@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
 import httpx
+from openai import BadRequestError
 
 from ai.decisions_client import parse_usage_metrics
 from ai.http_client import ManagedOpenAIClient, create_openai_client
@@ -115,6 +116,10 @@ class PlannerClient:
 
         thinking_style = self.settings.resolved_thinking_style()
         keep_reasoning = self.settings.should_preserve_reasoning_content()
+        use_stream = self.settings.planner_stream and not isinstance(
+            self.managed.http_client._transport,
+            httpx.MockTransport,
+        )
 
         accumulated_reasoning: list[str] = []
         tool_traces: list[ToolCallTrace] = []
@@ -136,30 +141,52 @@ class PlannerClient:
                 "tools": PLANNER_TOOLS,
                 "tool_choice": "auto",
             }
-            if thinking_style == "deepseek":
-                req_kwargs["extra_body"] = {
-                    "thinking": {"type": "enabled" if self.settings.planner_thinking_enabled else "disabled"}
-                }
-            elif thinking_style == "openai" and self.settings.planner_reasoning_effort:
-                req_kwargs["reasoning_effort"] = self.settings.planner_reasoning_effort
+            if self.settings.planner_max_tokens > 0:
+                req_kwargs["max_tokens"] = self.settings.planner_max_tokens
 
-            resp = await self.managed.client.chat.completions.create(**req_kwargs)
-            round_usage = parse_usage_metrics(getattr(resp, "usage", None))
+            effort = (self.settings.planner_reasoning_effort or "").strip().lower()
+            thinking_off = (not self.settings.planner_thinking_enabled) or effort in {
+                "disabled",
+                "none",
+                "off",
+            }
+
+            if thinking_style == "deepseek":
+                if thinking_off:
+                    req_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+                else:
+                    req_kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
+                    if effort:
+                        req_kwargs["reasoning_effort"] = effort
+            elif thinking_style == "openai" and not thinking_off and effort:
+                req_kwargs["reasoning_effort"] = effort
+
+            if use_stream:
+                content_str, rc, serialized_tcs, round_usage = await self._run_streaming_round(
+                    req_kwargs=req_kwargs,
+                    prior_reasoning="\n\n".join(accumulated_reasoning),
+                    tool_traces=tool_traces,
+                    retrieved_snippets=retrieved_snippets,
+                    on_update=on_update,
+                )
+            else:
+                resp = await self.managed.client.chat.completions.create(**req_kwargs)
+                round_usage = parse_usage_metrics(getattr(resp, "usage", None))
+                msg = resp.choices[0].message
+                rc = _extract_reasoning_content(msg)
+                content_str = msg.content or ""
+                serialized_tcs = _serialize_tool_calls(getattr(msg, "tool_calls", None) or [])
+
             total_usage.input_tokens += round_usage.input_tokens
             total_usage.output_tokens += round_usage.output_tokens
             total_usage.cached_tokens += round_usage.cached_tokens
             total_usage.cache_write_tokens += round_usage.cache_write_tokens
             total_usage.total_tokens += round_usage.total_tokens
 
-            msg = resp.choices[0].message
-            rc = _extract_reasoning_content(msg)
             if rc:
                 accumulated_reasoning.append(rc)
 
-            content_str = msg.content or ""
-            tool_calls = getattr(msg, "tool_calls", None) or []
-
-            if not tool_calls:
+            if not serialized_tcs:
                 final_summary = content_str.strip()
                 if on_update is not None:
                     await on_update("\n\n".join(accumulated_reasoning), tool_traces, retrieved_snippets)
@@ -170,16 +197,17 @@ class PlannerClient:
             assistant_msg: dict[str, Any] = {
                 "role": "assistant",
                 "content": content_str,
-                "tool_calls": _serialize_tool_calls(tool_calls),
+                "tool_calls": serialized_tcs,
             }
             if keep_reasoning and rc is not None:
                 assistant_msg["reasoning_content"] = rc
             messages.append(assistant_msg)
 
             # Execute each requested tool and append `role: "tool"` outputs
-            for tc in tool_calls:
-                fn_name = tc.function.name
-                raw_args = tc.function.arguments or "{}"
+            for tc in serialized_tcs:
+                fn_obj = tc.get("function") or {}
+                fn_name = str(fn_obj.get("name", ""))
+                raw_args = str(fn_obj.get("arguments") or "{}")
                 try:
                     parsed_args = json.loads(raw_args)
                 except json.JSONDecodeError:
@@ -207,7 +235,7 @@ class PlannerClient:
                 messages.append(
                     {
                         "role": "tool",
-                        "tool_call_id": tc.id,
+                        "tool_call_id": str(tc.get("id", "")),
                         "content": result_text,
                     }
                 )
@@ -228,6 +256,81 @@ class PlannerClient:
             model=self.settings.planner_model,
             rounds_used=rounds_used,
         )
+
+    async def _run_streaming_round(
+        self,
+        *,
+        req_kwargs: dict[str, Any],
+        prior_reasoning: str,
+        tool_traces: list[ToolCallTrace],
+        retrieved_snippets: list[str],
+        on_update: ThinkingCallback | None,
+    ) -> tuple[str, str | None, list[dict[str, Any]], TokenUsageMetrics]:
+        """Stream SSE chunks from Chat Completions so `reasoning_content` scrolls live in the UI."""
+        try:
+            stream = await self.managed.client.chat.completions.create(
+                **req_kwargs,
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+        except BadRequestError:
+            # Some local inference servers do not support `stream_options`; retry with plain `stream=True`
+            stream = await self.managed.client.chat.completions.create(**req_kwargs, stream=True)
+
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tc_builders: dict[int, dict[str, Any]] = {}
+        usage = TokenUsageMetrics()
+        last_emit = 0.0
+
+        async for chunk in stream:
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage is not None:
+                usage = parse_usage_metrics(chunk_usage)
+
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
+            delta = choices[0].delta
+
+            rc_piece = _extract_reasoning_content(delta)
+            if rc_piece:
+                reasoning_parts.append(rc_piece)
+                now = time.perf_counter()
+                if on_update is not None and (now - last_emit) >= 0.12:
+                    cur_rc = "".join(reasoning_parts)
+                    merged = f"{prior_reasoning}\n\n{cur_rc}".strip() if prior_reasoning else cur_rc
+                    await on_update(merged, tool_traces, retrieved_snippets)
+                    last_emit = now
+
+            c_piece = getattr(delta, "content", None)
+            if c_piece:
+                content_parts.append(str(c_piece))
+
+            for tc_delta in getattr(delta, "tool_calls", None) or []:
+                idx = int(getattr(tc_delta, "index", 0) or 0)
+                entry = tc_builders.setdefault(
+                    idx,
+                    {
+                        "id": "",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                if getattr(tc_delta, "id", None):
+                    entry["id"] = str(tc_delta.id)
+                if getattr(tc_delta, "type", None):
+                    entry["type"] = str(tc_delta.type)
+                fn_delta = getattr(tc_delta, "function", None)
+                if fn_delta is not None:
+                    if getattr(fn_delta, "name", None):
+                        entry["function"]["name"] += str(fn_delta.name)
+                    if getattr(fn_delta, "arguments", None):
+                        entry["function"]["arguments"] += str(fn_delta.arguments)
+
+        serialized_tcs = [tc_builders[i] for i in sorted(tc_builders)]
+        full_reasoning = "".join(reasoning_parts) if reasoning_parts else None
+        return "".join(content_parts), full_reasoning, serialized_tcs, usage
 
     def _dispatch_tool(
         self,

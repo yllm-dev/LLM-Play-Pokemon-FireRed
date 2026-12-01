@@ -115,8 +115,10 @@ DECISIONS_EXPLICIT_CACHE_BREAKPOINT=false
 PLANNER_BASE_URL=https://api.deepseek.com
 PLANNER_API_KEY=sk-xxxxxxxxxxxxxxxx
 PLANNER_MODEL=deepseek-flash
-PLANNER_THINKING_STYLE=deepseek
+PLANNER_THINKING_STYLE=auto
 PLANNER_THINKING_ENABLED=true
+# 思考强度：disabled | low(推荐默认，避免默认 high 档长思考延迟) | medium | high | max
+PLANNER_REASONING_EFFORT=low
 PLANNER_REASONING_PASSBACK=auto
 
 # 真实火红 ROM 路径（如未精确命中，会自动发现 ./roms/*.gba）

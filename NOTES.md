@@ -37,9 +37,10 @@
 - 缓存表现则非常理想：OpenAI `gpt-6-luna` 静态前缀 100% 命中缓存（整体 `68%–73%`），DeepSeek KV 缓存命中 **`79.6%–89.9%`**。
 
 ### 机械层与提示词协同建议（迁移自有本地引擎参考）
-1. **提示词层（软约束，已补齐）**：`ai/prompts.py` 的 `SYSTEM2_STATIC_RULES` 已明确要求思考保持精炼，且**当前章节原文已在 `ACTIVE WALKTHROUGH CHAPTER` 中给出，切图前不要重复调用 `search_walkthrough` / `read_walkthrough_section`**，可直接砍掉多轮无效工具往返；
-2. **机械 / 推理引擎层（硬上限，自有引擎必备）**：单轮长思考的硬耗时上限无法单靠提示词完全锁死，建议在自有推理引擎侧提供 `max_thinking_tokens` / `max_tokens` 与 `PLANNER_MAX_TOOL_ROUNDS=3` 硬限制；
-3. **免鉴权协议核对**：自有本地引擎切换时，只需在 `.env` 清空 `DECISIONS_API_KEY` / `PLANNER_API_KEY`（`ai/http_client.py` 已通过 `httpx` hook 彻底剥离 `Authorization` 头），并按引擎特性调整 `PLANNER_THINKING_STYLE` 与 `PLANNER_REASONING_PASSBACK`。
+1. **已接入 `PLANNER_REASONING_EFFORT`（默认 `low`）与控制台热切换**：实测 `deepseek-flash` 不传 `reasoning_effort` 时默认按 `high` 档位执行（“雷霆思考”），改为 `PLANNER_REASONING_EFFORT=low` 后常规响应降至 ~0.7–3s，亦可在 Web 控制台顶部下拉框实时切换 `关(disabled) / 低(low) / 中 / 高 / 满血(max)`；
+2. **提示词层（软约束，已补齐）**：`ai/prompts.py` 的 `SYSTEM2_STATIC_RULES` 已明确要求思考保持精炼，且**当前章节原文已在 `ACTIVE WALKTHROUGH CHAPTER` 中给出，切图前不要重复调用 `search_walkthrough` / `read_walkthrough_section`**，可直接砍掉多轮无效工具往返；
+3. **机械 / 推理引擎层（硬上限，自有引擎必备）**：已提供可选 `PLANNER_MAX_TOKENS`（默认 `0` 不限）与 `PLANNER_MAX_TOOL_ROUNDS` 配置；自有推理引擎还可进一步支持 `max_thinking_tokens`；
+4. **免鉴权协议核对**：自有本地引擎切换时，只需在 `.env` 清空 `DECISIONS_API_KEY` / `PLANNER_API_KEY`（`ai/http_client.py` 已通过 `httpx` hook 彻底剥离 `Authorization` 头），并按引擎特性调整 `PLANNER_THINKING_STYLE` 与 `PLANNER_REASONING_PASSBACK`。
 
 ---
 

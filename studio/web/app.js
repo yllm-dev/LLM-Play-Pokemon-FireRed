@@ -11,7 +11,96 @@ const el = (id) => document.getElementById(id);
 
 let currentState = null;
 let ws = null;
+let wsVideo = null;
 let reconnectTimer = null;
+let videoReconnectTimer = null;
+let videoStreamActive = false;
+let latestBitmap = null;
+let fpsFrameCount = 0;
+let lastFpsStamp = performance.now();
+
+const canvas = el("gba-canvas");
+const ctx = canvas ? canvas.getContext("2d") : null;
+
+function drawOverworldGridOverlay() {
+  if (!ctx || !canvas) return;
+  const opts = currentState?.options || {};
+  const scene = currentState?.scene || "overworld";
+  if (!opts.enable_grid_overlay || scene !== "overworld") return;
+
+  const cols = 15;
+  const rows = 10;
+  const tile = canvas.width / cols; // 32px on 480x320 canvas
+  const pCol = 7;
+  const pRow = 5; // Verified FireRed standing tile row
+
+  ctx.save();
+  ctx.strokeStyle = "rgba(0, 245, 212, 0.32)";
+  ctx.lineWidth = 1;
+  for (let c = 1; c < cols; c++) {
+    ctx.beginPath();
+    ctx.moveTo(c * tile + 0.5, 0);
+    ctx.lineTo(c * tile + 0.5, canvas.height);
+    ctx.stroke();
+  }
+  for (let r = 1; r < rows; r++) {
+    ctx.beginPath();
+    ctx.moveTo(0, r * tile + 0.5);
+    ctx.lineTo(canvas.width, r * tile + 0.5);
+    ctx.stroke();
+  }
+
+  // Player center cell (0, 0)
+  ctx.fillStyle = "rgba(255, 209, 102, 0.18)";
+  ctx.strokeStyle = "rgba(255, 209, 102, 0.92)";
+  ctx.lineWidth = 2;
+  ctx.fillRect(pCol * tile + 1, pRow * tile + 1, tile - 2, tile - 2);
+  ctx.strokeRect(pCol * tile + 1, pRow * tile + 1, tile - 2, tile - 2);
+  ctx.fillStyle = "rgba(255, 238, 150, 0.96)";
+  ctx.font = "bold 10px monospace";
+  ctx.fillText("0,0", pCol * tile + 5, pRow * tile + 13);
+
+  // Adjacent cardinal direction tags U / D / L / R
+  const dirs = [
+    [0, -1, "U"],
+    [0, 1, "D"],
+    [-1, 0, "L"],
+    [1, 0, "R"],
+  ];
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.85)";
+  ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+  ctx.lineWidth = 1.5;
+  for (const [dx, dy, lbl] of dirs) {
+    const x = (pCol + dx) * tile;
+    const y = (pRow + dy) * tile;
+    ctx.fillRect(x + 1, y + 1, tile - 2, tile - 2);
+    ctx.strokeRect(x + 1, y + 1, tile - 2, tile - 2);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 12px monospace";
+    ctx.fillText(lbl, x + tile / 2 - 4, y + tile / 2 + 4);
+    ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+  }
+  ctx.restore();
+}
+
+function paintCanvas(bitmap) {
+  if (!ctx || !canvas || !bitmap) return;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  drawOverworldGridOverlay();
+}
+
+async function paintBase64Fallback(b64) {
+  if (!b64 || videoStreamActive) return;
+  const img = new Image();
+  img.onload = () => {
+    if (!ctx || !canvas) return;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    drawOverworldGridOverlay();
+  };
+  img.src = `data:image/png;base64,${b64}`;
+}
 
 async function apiPost(path, body = {}) {
   const res = await fetch(path, {
@@ -68,18 +157,22 @@ function renderState(state) {
   const opts = state.options || {};
   if (el("toggle-grid")) el("toggle-grid").checked = Boolean(opts.enable_grid_overlay);
   if (el("toggle-wram")) el("toggle-wram").checked = Boolean(opts.enable_wram_probe);
+  if (el("select-thinking") && opts.planner_reasoning_effort) {
+    el("select-thinking").value = opts.planner_reasoning_effort;
+  }
   if (el("speed-slider") && opts.speed_multiplier) {
     el("speed-slider").value = opts.speed_multiplier;
     el("speed-val").textContent = `${Number(opts.speed_multiplier).toFixed(1)}x`;
   }
 
-  // Game viewport image
+  // Game viewport fallback & instant client grid refresh
   const useGrid = Boolean(opts.enable_grid_overlay);
-  const b64 = useGrid && state.frame_ai_b64 ? state.frame_ai_b64 : state.frame_native_b64;
-  if (b64) {
-    el("gba-screen").src = `data:image/png;base64,${b64}`;
+  if (state.frame_native_b64 && !videoStreamActive) {
+    paintBase64Fallback(state.frame_native_b64);
+  } else if (latestBitmap) {
+    paintCanvas(latestBitmap);
   }
-  el("viewport-mode-tag").textContent = useGrid ? "AI GRID VIEW" : "NATIVE PIXEL VIEW";
+  el("viewport-mode-tag").textContent = useGrid ? "60FPS LIVE + AI GRID" : "60FPS NATIVE PIXEL";
   el("planner-banner").classList.toggle("hidden", !state.planner_active);
   el("planner-panel").classList.toggle("thinking", Boolean(state.planner_active));
 
@@ -307,6 +400,10 @@ function bindConsoleControls() {
   el("btn-step").addEventListener("click", () => apiPost("/api/control/step"));
   el("btn-replan").addEventListener("click", () => apiPost("/api/control/force_planner", { reason: "manual_studio_trigger" }));
 
+  el("select-thinking").addEventListener("change", (ev) => {
+    apiPost("/api/control/settings", { planner_reasoning_effort: ev.target.value });
+  });
+
   el("speed-slider").addEventListener("change", (ev) => {
     const val = Number(ev.target.value);
     el("speed-val").textContent = `${val.toFixed(1)}x`;
@@ -403,7 +500,44 @@ function bindConsoleControls() {
   });
 }
 
+function connectVideoWebSocket() {
+  const proto = window.location.protocol === "https:" ? "wss" : "ws";
+  wsVideo = new WebSocket(`${proto}://${window.location.host}/ws/video`);
+  wsVideo.binaryType = "blob";
+
+  wsVideo.onopen = () => {
+    videoStreamActive = true;
+  };
+  wsVideo.onmessage = async (ev) => {
+    if (!(ev.data instanceof Blob)) return;
+    try {
+      const bmp = await createImageBitmap(ev.data);
+      if (latestBitmap) latestBitmap.close();
+      latestBitmap = bmp;
+      paintCanvas(bmp);
+
+      fpsFrameCount += 1;
+      const now = performance.now();
+      if (now - lastFpsStamp >= 1000) {
+        const fps = Math.round((fpsFrameCount * 1000) / (now - lastFpsStamp));
+        if (el("fps-tag")) el("fps-tag").textContent = `${fps} FPS LIVE`;
+        fpsFrameCount = 0;
+        lastFpsStamp = now;
+      }
+    } catch (err) {
+      console.error("Video frame decode error", err);
+    }
+  };
+  wsVideo.onclose = () => {
+    videoStreamActive = false;
+    if (el("fps-tag")) el("fps-tag").textContent = "RECONNECTING...";
+    clearTimeout(videoReconnectTimer);
+    videoReconnectTimer = setTimeout(connectVideoWebSocket, 1200);
+  };
+}
+
 initStaticDom();
 bindConsoleControls();
 fetch("/api/state").then((r) => r.json()).then(renderState).catch(() => {});
 connectWebSocket();
+connectVideoWebSocket();

@@ -420,3 +420,78 @@ def test_parse_usage_metrics_fallbacks() -> None:
 
     m3 = parse_usage_metrics({"prompt_tokens": 1000, "prompt_cache_hit_tokens": 880})
     assert m3.cached_tokens == 880 and m3.cache_hit_rate == pytest.approx(0.88)
+
+
+@pytest.mark.asyncio
+async def test_deepseek_reasoning_effort_low_and_disabled() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "id": "c-effort",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "deepseek-flash",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}],
+            },
+        )
+
+    kb = WalkthroughIndex("./walkthrough/guides")
+
+    # 1. Default auto style + deepseek-flash + effort=low -> sends BOTH thinking.enabled AND reasoning_effort=low
+    s_low = Settings(
+        planner_base_url="https://api.deepseek.com",
+        planner_api_key="sk-fake",
+        planner_model="deepseek-flash",
+        planner_thinking_style="auto",
+        planner_reasoning_effort="low",
+        planner_max_tokens=1024,
+    )
+    assert s_low.resolved_thinking_style() == "deepseek"
+    c_low = PlannerClient(s_low, transport=httpx.MockTransport(handler))
+    try:
+        await c_low.plan(
+            walkthrough=kb,
+            quest_state=QuestState(),
+            recent_steps=[],
+            wram=None,
+            enable_wram_probe=False,
+            trigger_reason="test_low",
+            image_b64="AAAA",
+            current_step=1,
+        )
+    finally:
+        await c_low.aclose()
+
+    assert captured[0]["thinking"] == {"type": "enabled"}
+    assert captured[0]["reasoning_effort"] == "low"
+    assert captured[0]["max_tokens"] == 1024
+
+    # 2. effort=disabled -> sends thinking.disabled and omits reasoning_effort
+    s_off = Settings(
+        planner_base_url="https://api.deepseek.com",
+        planner_api_key="sk-fake",
+        planner_model="deepseek-flash",
+        planner_thinking_style="auto",
+        planner_reasoning_effort="disabled",
+    )
+    c_off = PlannerClient(s_off, transport=httpx.MockTransport(handler))
+    try:
+        await c_off.plan(
+            walkthrough=kb,
+            quest_state=QuestState(),
+            recent_steps=[],
+            wram=None,
+            enable_wram_probe=False,
+            trigger_reason="test_off",
+            image_b64="AAAA",
+            current_step=2,
+        )
+    finally:
+        await c_off.aclose()
+
+    assert captured[1]["thinking"] == {"type": "disabled"}
+    assert "reasoning_effort" not in captured[1]

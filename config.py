@@ -59,9 +59,10 @@ class Settings(BaseModel):
     planner_model: str = Field(default="deepseek-flash")
     planner_thinking_style: ThinkingStyleKind = Field(default="auto")
     planner_thinking_enabled: bool = Field(default=True)
-    planner_reasoning_effort: str = Field(default="")
+    planner_reasoning_effort: str = Field(default="low")
     planner_reasoning_passback: ReasoningPassbackKind = Field(default="auto")
     planner_max_tool_rounds: int = Field(default=5, ge=1, le=12)
+    planner_max_tokens: int = Field(default=0, ge=0)
 
     # Emulator & Paths
     rom_path: str = Field(default="./roms/pokemon_firered.gba")
@@ -86,7 +87,13 @@ class Settings(BaseModel):
     studio_host: str = Field(default="127.0.0.1")
     studio_port: int = Field(default=8000, ge=1, le=65535)
     recording_fps: int = Field(default=60, ge=10, le=120)
+    video_stream_fps: int = Field(default=60, ge=10, le=60)
     ffmpeg_bin: str = Field(default="ffmpeg")
+
+    # Asynchronous Real-Time Dual-Brain Runtime
+    async_dual_brain: bool = Field(default=True)
+    async_continue_confidence: float = Field(default=0.60, ge=0.0, le=1.0)
+    planner_stream: bool = Field(default=True)
 
     # Auto-Save & Auto-Resume
     autosave_enabled: bool = Field(default=True)
@@ -107,13 +114,11 @@ class Settings(BaseModel):
     def resolved_thinking_style(self) -> Literal["deepseek", "openai", "none"]:
         if self.planner_thinking_style != "auto":
             return self.planner_thinking_style
-        if self.planner_reasoning_effort:
-            return "openai"
         model_l = self.planner_model.lower()
         url_l = self.planner_base_url.lower()
         if "deepseek" in model_l or "deepseek" in url_l:
             return "deepseek"
-        if any(tok in model_l for tok in ("o1", "o3", "o4", "gpt-5", "gpt-6")):
+        if self.planner_reasoning_effort or any(tok in model_l for tok in ("o1", "o3", "o4", "gpt-5", "gpt-6")):
             return "openai"
         return "none"
 
@@ -182,9 +187,10 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         planner_model=_env_str("PLANNER_MODEL", "deepseek-flash"),
         planner_thinking_style=_env_str("PLANNER_THINKING_STYLE", "auto"),  # type: ignore[arg-type]
         planner_thinking_enabled=_env_bool("PLANNER_THINKING_ENABLED", True),
-        planner_reasoning_effort=_env_str("PLANNER_REASONING_EFFORT", ""),
+        planner_reasoning_effort=_env_str("PLANNER_REASONING_EFFORT", "low"),
         planner_reasoning_passback=_env_str("PLANNER_REASONING_PASSBACK", "auto"),  # type: ignore[arg-type]
         planner_max_tool_rounds=_env_int("PLANNER_MAX_TOOL_ROUNDS", 5),
+        planner_max_tokens=_env_int("PLANNER_MAX_TOKENS", 0),
         rom_path=_env_str("ROM_PATH", "./roms/pokemon_firered.gba"),
         emulator_backend=_env_str("EMULATOR_BACKEND", "auto"),  # type: ignore[arg-type]
         libretro_core_path=_env_str("LIBRETRO_CORE_PATH", ""),
@@ -203,7 +209,11 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         studio_host=_env_str("STUDIO_HOST", "127.0.0.1"),
         studio_port=_env_int("STUDIO_PORT", 8000),
         recording_fps=_env_int("RECORDING_FPS", 60),
+        video_stream_fps=_env_int("VIDEO_STREAM_FPS", 60),
         ffmpeg_bin=_env_str("FFMPEG_BIN", "ffmpeg"),
+        async_dual_brain=_env_bool("ASYNC_DUAL_BRAIN", True),
+        async_continue_confidence=_env_float("ASYNC_CONTINUE_CONFIDENCE", 0.60),
+        planner_stream=_env_bool("PLANNER_STREAM", True),
         autosave_enabled=_env_bool("AUTOSAVE_ENABLED", True),
         autosave_interval_steps=_env_int("AUTOSAVE_INTERVAL_STEPS", 50),
         autosave_on_map_change=_env_bool("AUTOSAVE_ON_MAP_CHANGE", True),

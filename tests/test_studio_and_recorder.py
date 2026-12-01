@@ -93,6 +93,35 @@ def test_studio_rest_websocket_broadcast_and_trajectory(tmp_path: Path) -> None:
         assert (traj_path.parent / lines[0]["keyframe"]).is_file()
 
 
+def test_realtime_binary_video_websocket_streams_while_paused(tmp_path: Path) -> None:
+    settings = Settings(
+        ai_mode="mock",
+        emulator_backend="mock",
+        saves_dir=tmp_path / "saves",
+        recordings_dir=tmp_path / "recordings",
+        walkthrough_dir=Path("./walkthrough/guides"),
+    )
+    app = create_app(
+        settings=settings,
+        force_mock=True,
+        start_paused=True,
+        auto_run_loop=False,
+        enable_realtime_ticker=True,
+    )
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/video") as ws_video:
+            frame1 = ws_video.receive_bytes()
+            assert frame1.startswith(b"\x89PNG\r\n\x1a\n")
+            # Trigger manual movement while AI is paused -> live video stream pushes updated PNG immediately
+            m_res = client.post("/api/control/manual_action", json={"action": "UP"})
+            assert m_res.status_code == 200
+            frame2 = ws_video.receive_bytes()
+            assert frame2.startswith(b"\x89PNG\r\n\x1a\n")
+        health = client.get("/api/health").json()
+        assert health["ticker_running"] is True
+        assert health["frames_ticked"] >= 5
+
+
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="ffmpeg/ffprobe not installed")
 def test_ffmpeg_1080p60_composite_mp4_recording(tmp_path: Path) -> None:
     emu = MockGbaEmulator(saves_dir=tmp_path / "saves")

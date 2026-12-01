@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from ai.loop import DualBrainLoop
 from config import Settings, load_settings
 from emulator import GbaEmulator, create_emulator
+from studio.realtime import RealtimeEmulatorTicker, VideoStreamHub
 from studio.recorder import FfmpegMp4Recorder
 from studio.state import StudioStateStore
 from studio.trajectory import TrajectoryLogger
@@ -36,6 +37,7 @@ class RuntimeOptionsBody(BaseModel):
     speed_multiplier: float | None = None
     enable_grid_overlay: bool | None = None
     enable_wram_probe: bool | None = None
+    planner_reasoning_effort: str | None = None
 
 
 class WalkthroughSaveBody(BaseModel):
@@ -54,6 +56,8 @@ class StudioContext:
     walkthrough: WalkthroughIndex
     loop: DualBrainLoop
     state_store: StudioStateStore
+    video_hub: VideoStreamHub
+    ticker: RealtimeEmulatorTicker
     trajectory: TrajectoryLogger
     recorder: FfmpegMp4Recorder
     loop_task: asyncio.Task[None] | None = None
@@ -67,8 +71,9 @@ def create_app(
     auto_run_loop: bool = True,
     fresh_start: bool = False,
     verbose_diagnostics: bool = True,
+    enable_realtime_ticker: bool = True,
 ) -> FastAPI:
-    """Build the FastAPI Web Studio server with WebSocket live broadcast and REST controls."""
+    """Build the FastAPI Web Studio server with 60Hz live video WebSocket and async dual-brain loop."""
     cfg = settings or load_settings()
     if force_mock and cfg.ai_mode == "auto":
         cfg = cfg.model_copy(update={"ai_mode": "mock", "emulator_backend": "mock"})
@@ -76,11 +81,27 @@ def create_app(
     emulator = create_emulator(cfg, force_mock=force_mock)
     walkthrough = WalkthroughIndex(cfg.walkthrough_dir)
     state_store = StudioStateStore()
+    video_hub = VideoStreamHub()
     trajectory = TrajectoryLogger(cfg.recordings_dir)
     recorder = FfmpegMp4Recorder(
         recordings_dir=cfg.recordings_dir,
         ffmpeg_bin=cfg.ffmpeg_bin,
         default_fps=cfg.recording_fps,
+    )
+
+    loop_holder: list[DualBrainLoop] = []
+
+    def _on_live_frame(rgb_arr: Any, latest_state: dict[str, Any]) -> None:
+        if recorder.is_recording and latest_state:
+            recorder.update_live_game_frame(rgb_arr, latest_state)
+
+    ticker = RealtimeEmulatorTicker(
+        emulator=emulator,
+        video_hub=video_hub,
+        get_speed=lambda: loop_holder[0].speed_multiplier if loop_holder else 1.0,
+        get_latest_state=lambda: state_store.latest,
+        on_live_frame=_on_live_frame,
+        stream_fps=cfg.video_stream_fps,
     )
 
     async def _on_loop_event(payload: dict[str, Any]) -> None:
@@ -101,7 +122,10 @@ def create_app(
         emulator=emulator,
         walkthrough=walkthrough,
         on_event=_on_loop_event,
+        action_executor=ticker.execute_action_realtime if enable_realtime_ticker else None,
+        async_planner=cfg.async_dual_brain and auto_run_loop,
     )
+    loop_holder.append(loop)
     loop.paused = start_paused
     loop.verbose_diagnostics = verbose_diagnostics
 
@@ -125,6 +149,8 @@ def create_app(
         walkthrough=walkthrough,
         loop=loop,
         state_store=state_store,
+        video_hub=video_hub,
+        ticker=ticker,
         trajectory=trajectory,
         recorder=recorder,
     )
@@ -134,6 +160,8 @@ def create_app(
         initial = ctx.loop.build_studio_payload()
         initial["recording"] = ctx.recorder.status()
         await ctx.state_store.publish(initial)
+        if enable_realtime_ticker:
+            ctx.ticker.start()
         if auto_run_loop:
             ctx.loop_task = asyncio.create_task(ctx.loop.run_forever(), name="dual-brain-loop")
         try:
@@ -146,6 +174,7 @@ def create_app(
                     await ctx.loop_task
                 except asyncio.CancelledError:
                     pass
+            await ctx.ticker.stop()
             if ctx.recorder.is_recording:
                 ctx.recorder.stop()
             await ctx.loop.aclose()
@@ -171,9 +200,13 @@ def create_app(
             "status": "ok",
             "backend": ctx.emulator.backend_name,
             "ai_mode": ctx.loop.effective_ai_mode,
+            "async_dual_brain": ctx.loop.async_planner,
+            "ticker_running": ctx.ticker.is_running,
+            "frames_ticked": ctx.ticker.frames_ticked,
             "step": ctx.loop.step_count,
             "paused": ctx.loop.paused,
             "ws_clients": ctx.state_store.client_count,
+            "video_clients": ctx.video_hub.client_count,
             "recording": ctx.recorder.status(),
             "trajectory_file": str(ctx.trajectory.jsonl_path),
         }
@@ -232,6 +265,7 @@ def create_app(
             speed_multiplier=body.speed_multiplier,
             enable_grid_overlay=body.enable_grid_overlay,
             enable_wram_probe=body.enable_wram_probe,
+            planner_reasoning_effort=body.planner_reasoning_effort,
         )
         snap = ctx.loop.build_studio_payload()
         snap["recording"] = ctx.recorder.status()
@@ -240,6 +274,7 @@ def create_app(
 
     @app.post("/api/control/reset")
     async def reset_game() -> dict[str, Any]:
+        ctx.ticker.abort_pending_actions()
         ctx.emulator.reset()
         ctx.loop.stuck_detector.reset()
         ctx.loop.has_planned_once = False
@@ -263,6 +298,7 @@ def create_app(
     @app.post("/api/savestates/{slot}/load")
     async def load_slot(slot: str) -> dict[str, Any]:
         try:
+            ctx.ticker.abort_pending_actions()
             info = ctx.loop.load_checkpoint(slot)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -325,5 +361,16 @@ def create_app(
             await ctx.state_store.unregister(ws)
         except Exception:
             await ctx.state_store.unregister(ws)
+
+    @app.websocket("/ws/video")
+    async def video_websocket(ws: WebSocket) -> None:
+        await ctx.video_hub.register(ws)
+        try:
+            while True:
+                await ws.receive_text()
+        except WebSocketDisconnect:
+            await ctx.video_hub.unregister(ws)
+        except Exception:
+            await ctx.video_hub.unregister(ws)
 
     return app

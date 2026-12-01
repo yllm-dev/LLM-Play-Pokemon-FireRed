@@ -280,6 +280,7 @@ class FfmpegMp4Recorder:
         self._fps: int = default_fps
         self._frames_written: int = 0
         self._started_at: float = 0.0
+        self._last_compose_ts: float = 0.0
 
     @property
     def is_recording(self) -> bool:
@@ -303,6 +304,17 @@ class FfmpegMp4Recorder:
         raw = composed.tobytes()
         with self._lock:
             self._latest_rgb = raw
+        self._last_compose_ts = time.perf_counter()
+
+    def update_live_game_frame(self, rgb_array: Any, state: dict[str, Any], max_hz: float = 30.0) -> None:
+        """Throttled real-time frame update invoked by the 60Hz GBA ticker during MP4 recording."""
+        if not self.is_recording:
+            return
+        now = time.perf_counter()
+        if (now - self._last_compose_ts) < (1.0 / max(1.0, max_hz)):
+            return
+        img = rgb_array if isinstance(rgb_array, Image.Image) else Image.fromarray(rgb_array, mode="RGB")
+        self.update_from_state(img, state)
 
     def start(
         self,

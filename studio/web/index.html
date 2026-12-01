@@ -29,6 +29,17 @@
         <button id="btn-replan" class="btn btn-purple">🧠 召唤 System 2</button>
 
         <label class="ctrl-group">
+          <span>思考</span>
+          <select id="select-thinking" class="ctrl-select" title="DeepSeek / Planner 思考强度 (实时生效)">
+            <option value="disabled">关 (极速)</option>
+            <option value="low" selected>低 (推荐)</option>
+            <option value="medium">中</option>
+            <option value="high">高</option>
+            <option value="max">满血</option>
+          </select>
+        </label>
+
+        <label class="ctrl-group">
           <span>倍速 <strong id="speed-val">1.0x</strong></span>
           <input id="speed-slider" type="range" min="0.5" max="8" step="0.5" value="1" />
         </label>
@@ -56,13 +67,16 @@
       <section class="left-column">
         <div class="panel viewport-panel">
           <div class="panel-head">
-            <span class="panel-title">GAME VIEWPORT <small id="viewport-mode-tag">AI VISION</small></span>
-            <span class="location-tag" id="location-tag">Pallet Town (0, 0)</span>
+            <span class="panel-title">GAME VIEWPORT <small id="viewport-mode-tag">60FPS LIVE</small></span>
+            <div style="display:flex;align-items:center;gap:10px">
+              <span class="pill pill-cyan" id="fps-tag">-- FPS</span>
+              <span class="location-tag" id="location-tag">Pallet Town (0, 0)</span>
+            </div>
           </div>
           <div class="viewport-frame">
-            <img id="gba-screen" alt="Pokémon FireRed GBA Screen" />
+            <canvas id="gba-canvas" width="480" height="320" aria-label="Pokémon FireRed GBA Live Canvas"></canvas>
             <div class="planner-banner hidden" id="planner-banner">
-              <span class="pulse"></span> SYSTEM 2 THINKING &amp; CONSULTING WALKTHROUGH...
+              <span class="pulse"></span> SYSTEM 2 THINKING (ASYNC)
             </div>
           </div>
         </div>

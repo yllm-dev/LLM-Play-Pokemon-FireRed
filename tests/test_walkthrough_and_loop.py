@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import shutil
 from pathlib import Path
 
@@ -7,7 +8,7 @@ import pytest
 
 from ai.decisions_client import MockDecisionsClient
 from ai.loop import DualBrainLoop, StuckDetector, compute_call_cost_usd
-from ai.models import DecisionResult, QuestState, StepRecord, TokenUsageMetrics
+from ai.models import DecisionResult, PlannerResult, QuestState, StepRecord, TokenUsageMetrics
 from ai.planner_client import MockPlannerClient
 from ai.prompts import build_decisions_payload
 from config import Settings
@@ -303,4 +304,73 @@ def test_api_cost_calculation_matches_gpt6_luna_and_deepseek_flash_rates() -> No
 
     # Free local/mock inference reports $0.00
     assert compute_call_cost_usd(sys1_usage, s, is_planner=False, is_free=True) == 0.0
+
+
+class _SlowPlannerClient:
+    def __init__(self, delay_sec: float = 0.25) -> None:
+        self.delay_sec = delay_sec
+        self.calls = 0
+
+    async def plan(self, *, trigger_reason: str, current_step: int, **_kwargs) -> PlannerResult:
+        self.calls += 1
+        await asyncio.sleep(self.delay_sec)
+        return PlannerResult(
+            trigger_reason=trigger_reason,
+            reasoning_content="Async background plan completed cleanly.",
+            final_summary="Updated quest state asynchronously.",
+            updated_quest=QuestState(
+                chapter_id="02_route1_viridian_parcel",
+                sub_goal="Async updated sub-goal from background System 2",
+                updated_at_step=current_step,
+            ),
+            usage=TokenUsageMetrics(input_tokens=1000, cached_tokens=800, output_tokens=100),
+            model="slow-mock-planner",
+            rounds_used=1,
+        )
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_async_dual_brain_does_not_block_high_confidence_sys1_steps(tmp_path: Path) -> None:
+    settings = Settings(
+        ai_mode="mock",
+        emulator_backend="mock",
+        saves_dir=tmp_path / "saves",
+        async_dual_brain=True,
+        async_continue_confidence=0.60,
+    )
+    emu = MockGbaEmulator(saves_dir=settings.saves_dir)
+    kb = WalkthroughIndex("./walkthrough/guides")
+    slow_planner = _SlowPlannerClient(delay_sec=0.25)
+
+    loop = DualBrainLoop(
+        settings=settings,
+        emulator=emu,
+        walkthrough=kb,
+        decisions_client=MockDecisionsClient(settings),
+        planner_client=slow_planner,
+        async_planner=True,
+    )
+    try:
+        # Step 1 triggers cold_start background System 2 AND still executes high-conf System 1 immediately!
+        r1 = await loop.step_once()
+        assert r1.planner_triggered and r1.planner_reason == "cold_start"
+        assert r1.action == "UP"  # High confidence (0.89 >= 0.60) -> did NOT freeze waiting for System 2!
+        assert loop.planner_active is True
+
+        # Step 2 ALSO executes smoothly while System 2 is still running in the background!
+        r2 = await loop.step_once()
+        assert r2.action == "UP"
+        assert loop.planner_active is True
+
+        # Wait briefly for background System 2 task to finish and hot-swap `quest_state`
+        await asyncio.sleep(0.32)
+        assert loop.planner_active is False
+        assert loop.quest_state.chapter_id == "02_route1_viridian_parcel"
+        assert "Async updated sub-goal" in loop.quest_state.sub_goal
+        assert slow_planner.calls == 1
+    finally:
+        await loop.aclose()
 

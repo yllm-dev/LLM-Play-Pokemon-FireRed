@@ -151,6 +151,7 @@ class StuckDetector:
 
 
 StateEventCallback = Callable[[dict[str, Any]], Awaitable[None]]
+ActionExecutor = Callable[[str, str], Awaitable[int]]
 
 
 class DualBrainLoop:
@@ -165,11 +166,15 @@ class DualBrainLoop:
         decisions_client: BaseDecisionsClient | None = None,
         planner_client: BasePlannerClient | None = None,
         on_event: StateEventCallback | None = None,
+        action_executor: ActionExecutor | None = None,
+        async_planner: bool = False,
     ) -> None:
         self.settings = settings
         self.emulator = emulator
         self.walkthrough = walkthrough
         self.on_event = on_event
+        self.action_executor = action_executor
+        self.async_planner = async_planner
 
         self.effective_ai_mode = settings.resolve_effective_ai_mode()
         self.decisions_client: BaseDecisionsClient = (
@@ -221,9 +226,53 @@ class DualBrainLoop:
         self._last_map_autosave_step: int = 0
         self.verbose_diagnostics: bool = True
         self.diag_log: deque[str] = deque(maxlen=40)
+        self._bg_planner_task: asyncio.Task[PlannerResult] | None = None
 
         self._step_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
+
+    async def _execute_action(self, action: str, scene_hint: str) -> int:
+        if self.action_executor is not None:
+            return await self.action_executor(action, scene_hint)
+        return self.emulator.execute_action(
+            action,
+            scene_hint=scene_hint,
+            speed_multiplier=self.speed_multiplier,
+        )
+
+    def _is_planner_running(self) -> bool:
+        return self._bg_planner_task is not None and not self._bg_planner_task.done()
+
+    def _spawn_bg_planner(self, trigger_reason: str, ai_image_b64: str, wram: WramSnapshot) -> bool:
+        """Launch System 2 asynchronously in the background without freezing GBA video or System 1."""
+        if self._is_planner_running():
+            return False
+
+        async def _runner() -> PlannerResult:
+            try:
+                res = await self._run_planner(trigger_reason, ai_image_b64, wram)
+                if self.verbose_diagnostics:
+                    tools_txt = ", ".join(t.name for t in res.tool_calls) or "none"
+                    p_hit = res.usage.cache_hit_rate * 100.0
+                    plan_line = (
+                        f"  [SYS2 DONE] trigger={trigger_reason} | rounds={res.rounds_used} | "
+                        f"tools=[{tools_txt}] | lat={res.latency_ms:.0f}ms | "
+                        f"cache={p_hit:.1f}% | sub_goal={self.quest_state.sub_goal[:96]}"
+                    )
+                    self.diag_log.append(plan_line)
+                    logger.info("%s", plan_line)
+                await self._emit(self.build_studio_payload(planner_streaming=False, include_frames=False))
+                return res
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Background System 2 planner failed for trigger=%s", trigger_reason)
+                self.live_reasoning = f"[System 2 error on {trigger_reason}; continuing with System 1]"
+                await self._emit(self.build_studio_payload(planner_streaming=False, include_frames=False))
+                return PlannerResult(trigger_reason=trigger_reason)
+
+        self._bg_planner_task = asyncio.create_task(_runner(), name="sys2-async-planner")
+        return True
 
     def _is_sys1_free(self) -> bool:
         return self.effective_ai_mode == "mock" or (
@@ -334,6 +383,7 @@ class DualBrainLoop:
         speed_multiplier: float | None = None,
         enable_grid_overlay: bool | None = None,
         enable_wram_probe: bool | None = None,
+        planner_reasoning_effort: str | None = None,
     ) -> None:
         if speed_multiplier is not None:
             self.speed_multiplier = max(0.25, min(8.0, float(speed_multiplier)))
@@ -341,11 +391,21 @@ class DualBrainLoop:
             self.enable_grid_overlay = bool(enable_grid_overlay)
         if enable_wram_probe is not None:
             self.enable_wram_probe = bool(enable_wram_probe)
+        if planner_reasoning_effort is not None:
+            cleaned = planner_reasoning_effort.strip().lower()
+            if cleaned in {"disabled", "none", "off", "low", "medium", "high", "max", ""}:
+                self.settings.planner_reasoning_effort = cleaned
+                self.settings.planner_thinking_enabled = cleaned not in {"disabled", "none", "off"}
+                if hasattr(self.planner_client, "settings"):
+                    self.planner_client.settings.planner_reasoning_effort = cleaned
+                    self.planner_client.settings.planner_thinking_enabled = (
+                        self.settings.planner_thinking_enabled
+                    )
 
     async def manual_action(self, action: str) -> dict[str, Any]:
         """Allow the human operator in Console mode to directly press a GBA button."""
         async with self._step_lock:
-            self.emulator.execute_action(action, scene_hint=self.last_scene)
+            await self._execute_action(action, scene_hint=self.last_scene)
             self.last_native_frame = self.emulator.get_frame_image()
             self.last_ai_frame = prepare_ai_frame(
                 self.last_native_frame,
@@ -406,13 +466,17 @@ class DualBrainLoop:
     async def _run_planner(self, trigger_reason: str, ai_image_b64: str, wram: WramSnapshot) -> PlannerResult:
         self.planner_active = True
         self.live_reasoning = f"Waking System 2 ({trigger_reason})..."
-        await self._emit(self.build_studio_payload(planner_streaming=True))
+        await self._emit(
+            self.build_studio_payload(planner_streaming=True, include_frames=not self.async_planner)
+        )
 
         async def _on_update(reasoning: str, traces: list[ToolCallTrace], snippets: list[str]) -> None:
             self.live_reasoning = reasoning
             self.live_tool_calls = list(traces)
             self.live_snippets = list(snippets)
-            await self._emit(self.build_studio_payload(planner_streaming=True))
+            await self._emit(
+                self.build_studio_payload(planner_streaming=True, include_frames=not self.async_planner)
+            )
 
         try:
             result = await self.planner_client.plan(
@@ -478,7 +542,12 @@ class DualBrainLoop:
             if pre_trigger is not None:
                 planner_triggered = True
                 planner_reason = pre_trigger
-                await self._run_planner(pre_trigger, ai_b64, wram)
+                if self.async_planner:
+                    # Mark as scheduled so cold_start does not fire every frame while task runs
+                    self.has_planned_once = True
+                    self._spawn_bg_planner(pre_trigger, ai_b64, wram)
+                else:
+                    await self._run_planner(pre_trigger, ai_b64, wram)
 
             # 2. System 1 Fast Intuition Decision (single `/v1/decisions` forward pass)
             chapter_md = self.walkthrough.get_document_markdown(self.quest_state.chapter_id)
@@ -518,39 +587,61 @@ class DualBrainLoop:
             if not planner_triggered:
                 post_trigger = self._evaluate_post_triggers(decision, is_stuck, stuck_reason, prev_scene)
                 if post_trigger is not None:
-                    planner_triggered = True
-                    planner_reason = post_trigger
-                    await self._run_planner(post_trigger, ai_b64, wram)
-                    # Re-evaluate System 1 once with freshly updated QuestState for an informed action
-                    chapter_md = self.walkthrough.get_document_markdown(self.quest_state.chapter_id)
-                    decision = await self.decisions_client.decide(
-                        walkthrough_chapter_md=chapter_md,
-                        quest_state=self.quest_state,
-                        recent_steps=self.recent_steps[-8:],
-                        wram=wram if self.enable_wram_probe else None,
-                        enable_wram_probe=self.enable_wram_probe,
-                        image_b64=ai_b64,
-                    )
-                    self.last_decision = decision
-                    self.last_scene = decision.scene
-                    self.telemetry.record_usage(
-                        decision.usage,
-                        decision.latency_ms,
-                        is_planner=False,
-                        cost_usd=compute_call_cost_usd(
+                    if self.async_planner:
+                        if self._spawn_bg_planner(post_trigger, ai_b64, wram):
+                            planner_triggered = True
+                            planner_reason = post_trigger
+                    else:
+                        planner_triggered = True
+                        planner_reason = post_trigger
+                        await self._run_planner(post_trigger, ai_b64, wram)
+                        # Re-evaluate System 1 once with freshly updated QuestState for an informed action
+                        chapter_md = self.walkthrough.get_document_markdown(self.quest_state.chapter_id)
+                        decision = await self.decisions_client.decide(
+                            walkthrough_chapter_md=chapter_md,
+                            quest_state=self.quest_state,
+                            recent_steps=self.recent_steps[-8:],
+                            wram=wram if self.enable_wram_probe else None,
+                            enable_wram_probe=self.enable_wram_probe,
+                            image_b64=ai_b64,
+                        )
+                        self.last_decision = decision
+                        self.last_scene = decision.scene
+                        self.telemetry.record_usage(
                             decision.usage,
-                            self.settings,
+                            decision.latency_ms,
                             is_planner=False,
-                            is_free=self._is_sys1_free(),
-                        ),
-                    )
+                            cost_usd=compute_call_cost_usd(
+                                decision.usage,
+                                self.settings,
+                                is_planner=False,
+                                is_free=self._is_sys1_free(),
+                            ),
+                        )
 
-            # 4. Execute chosen GBA action with frame stabilization
-            self.emulator.execute_action(
-                decision.action,
-                scene_hint=decision.scene,
-                speed_multiplier=self.speed_multiplier,
-            )
+            # 4. Execute chosen GBA action (or hold safely while uncertain + background System 2 is thinking)
+            executed_action = decision.action
+            if self.async_planner and self._is_planner_running():
+                safe_to_continue = (
+                    not is_stuck
+                    and not decision.refused_questions
+                    and (
+                        decision.action_confidence >= self.settings.async_continue_confidence
+                        or (
+                            decision.scene in {"dialog", "cutscene_or_title"}
+                            and decision.action in {"A", "B", "START", "WAIT"}
+                            and decision.action_confidence >= 0.50
+                        )
+                    )
+                )
+                if safe_to_continue:
+                    await self._execute_action(decision.action, decision.scene)
+                else:
+                    # Low confidence while System 2 is actively calculating detour: let GBA idle smoothly at 60 FPS!
+                    executed_action = "WAIT"
+                    await asyncio.sleep(0.25)
+            else:
+                await self._execute_action(decision.action, decision.scene)
 
             # Capture settled post-action frame & WRAM for the live broadcast studio
             post_native = self.emulator.get_frame_image()
@@ -580,7 +671,7 @@ class DualBrainLoop:
                 outcome = "MOVED"
             elif (
                 decision.scene == "overworld"
-                and decision.action in {"UP", "DOWN", "LEFT", "RIGHT"}
+                and executed_action in {"UP", "DOWN", "LEFT", "RIGHT"}
                 and wram.in_game
                 and (wram.x, wram.y) == (post_wram.x, post_wram.y)
             ):
@@ -590,11 +681,13 @@ class DualBrainLoop:
                 else:
                     outcome = "BLOCKED"
                     diag_warnings.append("move_blocked_by_obstacle_or_npc")
+            elif executed_action == "WAIT" and self._is_planner_running():
+                outcome = "HOLD_FOR_PLAN"
             elif frame_dhash != post_dhash:
                 outcome = "VISUAL_ADVANCE"
             else:
                 outcome = "VISUAL_STATIC"
-                if decision.action in {"A", "B"}:
+                if executed_action in {"A", "B"}:
                     diag_warnings.append("screen_unchanged_after_confirm")
 
             if decision.action_confidence < 0.45:
@@ -615,7 +708,7 @@ class DualBrainLoop:
             record = StepRecord(
                 step=self.step_count,
                 scene=decision.scene,
-                action=decision.action,
+                action=executed_action,
                 confidence=decision.action_confidence,
                 needs_planner_prob=decision.needs_planner_prob,
                 action_probabilities=decision.action_probabilities,
@@ -639,7 +732,7 @@ class DualBrainLoop:
             self.diag_log.append(diag_line)
             if self.verbose_diagnostics:
                 logger.info("%s", diag_line)
-                if planner_triggered and self.last_planner is not None:
+                if planner_triggered and not self.async_planner and self.last_planner is not None:
                     p = self.last_planner
                     tools_txt = ", ".join(t.name for t in p.tool_calls) or "none"
                     p_hit = p.usage.cache_hit_rate * 100.0
@@ -650,6 +743,10 @@ class DualBrainLoop:
                     )
                     self.diag_log.append(plan_line)
                     logger.info("%s", plan_line)
+                elif planner_triggered and self.async_planner:
+                    spawn_line = f"  [SYS2 ASYNC] launched background planner (trigger={planner_reason})"
+                    self.diag_log.append(spawn_line)
+                    logger.info("%s", spawn_line)
 
             await self._emit(self.build_studio_payload(latest_record=record))
             return record
@@ -670,22 +767,32 @@ class DualBrainLoop:
         self,
         latest_record: StepRecord | None = None,
         planner_streaming: bool = False,
+        include_frames: bool = True,
     ) -> dict[str, Any]:
         """Build complete JSON-serializable state snapshot for WebSocket broadcast and MP4 HUD."""
-        _, native_b64 = encode_png_base64(self.last_native_frame)
-        _, ai_b64 = encode_png_base64(self.last_ai_frame)
+        native_b64 = ""
+        ai_b64 = ""
+        if include_frames:
+            _, native_b64 = encode_png_base64(self.last_native_frame)
+            _, ai_b64 = encode_png_base64(self.last_ai_frame)
         return {
             "type": "studio_state",
             "step": self.step_count,
             "paused": self.paused,
             "planner_active": self.planner_active,
             "planner_streaming": planner_streaming,
+            "async_dual_brain": self.async_planner,
             "backend": self.emulator.backend_name,
             "ai_mode": self.effective_ai_mode,
             "options": {
                 "speed_multiplier": self.speed_multiplier,
                 "enable_grid_overlay": self.enable_grid_overlay,
                 "enable_wram_probe": self.enable_wram_probe,
+                "planner_reasoning_effort": (
+                    "disabled"
+                    if not self.settings.planner_thinking_enabled
+                    else (self.settings.planner_reasoning_effort or "low")
+                ),
                 "confidence_threshold": self.settings.confidence_threshold,
                 "needs_planner_threshold": self.settings.needs_planner_threshold,
             },
@@ -743,6 +850,13 @@ class DualBrainLoop:
 
     async def aclose(self) -> None:
         self.stop()
+        if self._bg_planner_task is not None and not self._bg_planner_task.done():
+            self._bg_planner_task.cancel()
+            try:
+                await self._bg_planner_task
+            except asyncio.CancelledError:
+                pass
+            self._bg_planner_task = None
         if (
             self.settings.autosave_enabled
             and self.step_count > 0
