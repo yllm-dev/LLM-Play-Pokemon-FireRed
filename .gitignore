@@ -1,0 +1,29 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments & caches
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Secrets & local runtime files
+.env
+.env.local
+
+# ROMs, savestates, recordings, downloaded emulator cores, logs
+roms/
+saves/
+recordings/
+cores/
+logs/
+
+# OS files
+.DS_Store
+Thumbs.db

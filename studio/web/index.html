@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pokémon FireRed // Dual-Brain AI Broadcast Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app" class="studio-shell">
+    <!-- Top Header & Console Controls (Controls auto-hidden in ?mode=broadcast) -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" id="conn-dot"></span>
+        <div class="brand-text">
+          <h1>POKÉMON FIRERED <span class="accent">// DUAL-BRAIN AI</span></h1>
+          <div class="subline">
+            <span id="badge-backend" class="pill pill-cyan">EMU: --</span>
+            <span id="badge-aimode" class="pill pill-purple">AI: --</span>
+            <span id="badge-scene" class="pill pill-amber">SCENE: OVERWORLD</span>
+            <span id="badge-rec" class="pill pill-rec hidden">● REC 1080p60</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="console-only toolbar" id="console-toolbar">
+        <button id="btn-pause" class="btn btn-primary" title="Space">⏸ 暂停</button>
+        <button id="btn-step" class="btn">⏭ 单步</button>
+        <button id="btn-replan" class="btn btn-purple">🧠 召唤 System 2</button>
+
+        <label class="ctrl-group">
+          <span>倍速 <strong id="speed-val">1.0x</strong></span>
+          <input id="speed-slider" type="range" min="0.5" max="8" step="0.5" value="1" />
+        </label>
+
+        <label class="toggle-chip">
+          <input id="toggle-grid" type="checkbox" checked />
+          <span>AI网格</span>
+        </label>
+
+        <label class="toggle-chip">
+          <input id="toggle-wram" type="checkbox" checked />
+          <span>WRAM探针</span>
+        </label>
+
+        <button id="btn-savestate" class="btn">💾 存读档</button>
+        <button id="btn-walkthrough" class="btn">📖 攻略编辑</button>
+        <button id="btn-record" class="btn btn-danger">⏺ 录制 MP4</button>
+        <a href="/?mode=broadcast" target="_blank" class="btn btn-ghost">📺 OBS 直播视图</a>
+      </div>
+    </header>
+
+    <!-- Main 2-Column Broadcast Stage -->
+    <main class="stage-grid">
+      <!-- LEFT ZONE: GBA Game Viewport + Virtual GBA Pad + Party/Badges -->
+      <section class="left-column">
+        <div class="panel viewport-panel">
+          <div class="panel-head">
+            <span class="panel-title">GAME VIEWPORT <small id="viewport-mode-tag">AI VISION</small></span>
+            <span class="location-tag" id="location-tag">Pallet Town (0, 0)</span>
+          </div>
+          <div class="viewport-frame">
+            <img id="gba-screen" alt="Pokémon FireRed GBA Screen" />
+            <div class="planner-banner hidden" id="planner-banner">
+              <span class="pulse"></span> SYSTEM 2 THINKING &amp; CONSULTING WALKTHROUGH...
+            </div>
+          </div>
+        </div>
+
+        <div class="bottom-left-split">
+          <!-- Virtual GBA Controller Echo & Manual Override -->
+          <div class="panel pad-panel">
+            <div class="panel-head">
+              <span class="panel-title">GBA INPUT ECHO</span>
+              <span class="action-pill" id="last-action-badge">WAIT</span>
+            </div>
+            <div class="gba-pad">
+              <div class="dpad">
+                <button class="pad-btn d-up" data-action="UP">▲</button>
+                <button class="pad-btn d-left" data-action="LEFT">◀</button>
+                <div class="d-center"></div>
+                <button class="pad-btn d-right" data-action="RIGHT">▶</button>
+                <button class="pad-btn d-down" data-action="DOWN">▼</button>
+              </div>
+              <div class="ab-cluster">
+                <button class="pad-btn btn-round btn-b" data-action="B">B</button>
+                <button class="pad-btn btn-round btn-a" data-action="A">A</button>
+              </div>
+              <div class="meta-btns">
+                <button class="pad-btn btn-pill" data-action="SELECT">SELECT</button>
+                <button class="pad-btn btn-pill" data-action="START">START</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Party Pokémon HP & Kanto 8 Badges -->
+          <div class="panel party-panel">
+            <div class="panel-head">
+              <span class="panel-title">PARTY &amp; KANTO BADGES</span>
+              <span class="money-tag" id="money-tag">₽ 0</span>
+            </div>
+            <div id="party-list" class="party-list"></div>
+            <div id="badges-strip" class="badges-strip"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT ZONE: System 1 Radar + System 2 Slow Thinking & Quest + Telemetry -->
+      <section class="right-column">
+        <!-- Zone 2: System 1 Fast Decision Radar -->
+        <div class="panel radar-panel">
+          <div class="panel-head">
+            <span class="panel-title">SYSTEM 1 // DECISIONS RADAR</span>
+            <div class="lamps">
+              <span class="lamp" id="lamp-scene">OVERWORLD</span>
+              <span class="lamp" id="lamp-planner">PLANNER: 0%</span>
+            </div>
+          </div>
+          <div class="radar-body">
+            <div class="gauge-box">
+              <svg viewBox="0 0 120 120" class="conf-gauge">
+                <circle class="gauge-bg" cx="60" cy="60" r="48" />
+                <circle class="gauge-fg" id="conf-ring" cx="60" cy="60" r="48" />
+              </svg>
+              <div class="gauge-center">
+                <div class="gauge-val" id="conf-val">0%</div>
+                <div class="gauge-lbl">CONFIDENCE</div>
+                <div class="winner-tag" id="winner-tag">--</div>
+              </div>
+            </div>
+            <div class="prob-bars" id="prob-bars"></div>
+          </div>
+        </div>
+
+        <!-- Zone 3: System 2 Thinking & Quest Objective -->
+        <div class="panel planner-panel" id="planner-panel">
+          <div class="panel-head">
+            <span class="panel-title">SYSTEM 2 // THINKING &amp; QUEST TRACKER</span>
+            <span class="pill pill-purple" id="planner-model-tag">deepseek-flash</span>
+          </div>
+
+          <div class="quest-box">
+            <div class="quest-row">
+              <span class="q-label">OBJECTIVE</span>
+              <span class="q-text" id="quest-main">--</span>
+            </div>
+            <div class="quest-row">
+              <span class="q-label">SUB-GOAL</span>
+              <span class="q-text q-highlight" id="quest-sub">--</span>
+            </div>
+            <div class="quest-hints" id="quest-hints"></div>
+          </div>
+
+          <div class="thinking-box">
+            <div class="thinking-head">
+              <span>REASONING STREAM</span>
+              <span id="planner-trigger-tag" class="trigger-tag">STANDBY</span>
+            </div>
+            <pre id="reasoning-stream" class="reasoning-stream">等待 System 2 规划器首次唤醒...</pre>
+            <div id="tool-pills" class="tool-pills"></div>
+            <div id="snippet-box" class="snippet-box hidden"></div>
+          </div>
+
+          <div class="console-only diag-box">
+            <div class="thinking-head">
+              <span>LIVE DIAGNOSTICS (MOVED / WARPED / BLOCKED)</span>
+            </div>
+            <pre id="diag-stream" class="diag-stream">等待步进诊断信息...</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Zone 4: Real-Time Performance & Prefix Cache Telemetry Footer -->
+    <footer class="panel telemetry-bar">
+      <div class="metric">
+        <span class="m-label">TOTAL STEPS</span>
+        <span class="m-value" id="tel-steps">0</span>
+      </div>
+      <div class="metric">
+        <span class="m-label">SYS1 LATENCY</span>
+        <span class="m-value cyan" id="tel-latency">0 ms</span>
+      </div>
+      <div class="metric">
+        <span class="m-label">SYS2 WAKEUPS</span>
+        <span class="m-value purple" id="tel-wakeups">0</span>
+      </div>
+      <div class="metric">
+        <span class="m-label">TOKENS (IN / CACHED)</span>
+        <span class="m-value" id="tel-tokens">0 / 0</span>
+      </div>
+      <div class="metric">
+        <span class="m-label">PREFIX CACHE HIT</span>
+        <span class="m-value emerald" id="tel-cache">0.0%</span>
+      </div>
+      <div class="metric">
+        <span class="m-label">EST. API COST</span>
+        <span class="m-value cyan" id="tel-cost">$0.0000</span>
+      </div>
+      <div class="metric">
+        <span class="m-label">AUTO-SAVE</span>
+        <span class="m-value" id="tel-autosave">--</span>
+      </div>
+      <div class="sparkline-wrap">
+        <span class="m-label">CACHE HIT CURVE (%)</span>
+        <svg id="cache-sparkline" viewBox="0 0 260 40" preserveAspectRatio="none">
+          <polyline id="cache-polyline" fill="none" stroke="#10b981" stroke-width="2.2" points="0,40 260,40" />
+        </svg>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Console Modal: SaveState / LoadState Manager -->
+  <div id="modal-savestate" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>💾 即时存档 / 读档槽位 (SaveStates)</h3>
+        <button class="btn btn-ghost" data-close-modal="modal-savestate">✕</button>
+      </div>
+      <div class="slot-actions">
+        <button class="btn btn-primary" data-save-slot="slot1">存入 Slot 1</button>
+        <button class="btn btn-primary" data-save-slot="slot2">存入 Slot 2</button>
+        <button class="btn btn-primary" data-save-slot="slot3">存入 Slot 3</button>
+        <button class="btn btn-purple" id="btn-load-autosave">⚡ 读取最新自动存档</button>
+        <button class="btn" id="btn-reset-rom">🔄 重置游戏</button>
+      </div>
+      <div id="savestate-list" class="savestate-list"></div>
+    </div>
+  </div>
+
+  <!-- Console Modal: Live Walkthrough Markdown Editor -->
+  <div id="modal-walkthrough" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>📖 本地火红攻略库编辑器 (实时更新 System 1/2 前缀)</h3>
+        <button class="btn btn-ghost" data-close-modal="modal-walkthrough">✕</button>
+      </div>
+      <div class="wt-editor-bar">
+        <select id="wt-select"></select>
+        <button id="btn-wt-save" class="btn btn-primary">💾 保存并重新索引</button>
+        <span id="wt-status" class="wt-status"></span>
+      </div>
+      <textarea id="wt-textarea" spellcheck="false"></textarea>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
