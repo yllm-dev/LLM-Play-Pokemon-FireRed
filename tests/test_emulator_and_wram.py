@@ -4,12 +4,14 @@ import struct
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 from emulator.base import GBA_HEIGHT, GBA_WIDTH
 from emulator.mock_backend import MockGbaEmulator
 from emulator.vision import (
     PLAYER_TILE_ROW,
     compute_dhash,
+    compute_ui_signature,
     draw_overworld_grid,
     prepare_ai_frame,
     upscale_nearest,
@@ -197,3 +199,21 @@ def test_vision_upscale_grid_overlay_and_dhash() -> None:
     emu.execute_action("UP")
     h2 = compute_dhash(emu.get_frame_image())
     assert h1 != h2
+
+
+def test_ui_signature_detects_tiny_menu_cursor_movement_missed_by_dhash() -> None:
+    # Build two 240x160 white dialog/Yes-No frames where only a tiny 6x8 black `▶` cursor moves down 16px
+    arr_top = np.full((GBA_HEIGHT, GBA_WIDTH, 3), 248, dtype=np.uint8)
+    arr_bot = arr_top.copy()
+    arr_top[72:80, 176:182, :] = 16  # Row 1 ("YES")
+    arr_bot[88:96, 176:182, :] = 16  # Row 2 ("NO")
+
+    img_top = Image.fromarray(arr_top, mode="RGB")
+    img_bot = Image.fromarray(arr_bot, mode="RGB")
+
+    # 4x4-block Nyquist UI signature MUST distinguish the cursor row cleanly
+    sig_top = compute_ui_signature(img_top)
+    sig_bot = compute_ui_signature(img_bot)
+    assert sig_top != sig_bot
+    # Identical frame yields identical signature
+    assert compute_ui_signature(img_top.copy()) == sig_top

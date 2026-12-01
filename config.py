@@ -43,6 +43,18 @@ def _env_str(key: str, default: str) -> str:
     return raw.strip()
 
 
+def _env_max_tokens(key: str, default: int) -> int:
+    """Parse optional max_tokens cap; `0`, `-1`, or `unlimited`/`none`/`off` disables capping."""
+    raw = os.getenv(key)
+    if raw is None or raw.strip() == "":
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned in {"0", "-1", "none", "unlimited", "inf", "off", "false"}:
+        return 0
+    val = int(cleaned)
+    return 0 if val <= 0 else val
+
+
 class Settings(BaseModel):
     """Typed runtime settings loaded from `.env` and environment variables."""
 
@@ -62,7 +74,7 @@ class Settings(BaseModel):
     planner_reasoning_effort: str = Field(default="low")
     planner_reasoning_passback: ReasoningPassbackKind = Field(default="auto")
     planner_max_tool_rounds: int = Field(default=5, ge=1, le=12)
-    planner_max_tokens: int = Field(default=0, ge=0)
+    planner_max_tokens: int = Field(default=3072, ge=-1)
 
     # Emulator & Paths
     rom_path: str = Field(default="./roms/pokemon_firered.gba")
@@ -76,7 +88,8 @@ class Settings(BaseModel):
     ai_mode: AiModeKind = Field(default="auto")
     confidence_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
     needs_planner_threshold: float = Field(default=0.60, ge=0.0, le=1.0)
-    stuck_steps_threshold: int = Field(default=6, ge=2, le=50)
+    stuck_steps_threshold: int = Field(default=4, ge=2, le=50)
+    planner_cooldown_steps: int = Field(default=3, ge=0, le=20)
     step_delay_seconds: float = Field(default=0.15, ge=0.0, le=10.0)
     vision_scale: int = Field(default=2, ge=1, le=4)
     vision_detail: VisionDetailKind = Field(default="high")
@@ -92,7 +105,7 @@ class Settings(BaseModel):
 
     # Asynchronous Real-Time Dual-Brain Runtime
     async_dual_brain: bool = Field(default=True)
-    async_continue_confidence: float = Field(default=0.60, ge=0.0, le=1.0)
+    async_continue_confidence: float = Field(default=0.45, ge=0.0, le=1.0)
     planner_stream: bool = Field(default=True)
 
     # Auto-Save & Auto-Resume
@@ -187,10 +200,10 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         planner_model=_env_str("PLANNER_MODEL", "deepseek-flash"),
         planner_thinking_style=_env_str("PLANNER_THINKING_STYLE", "auto"),  # type: ignore[arg-type]
         planner_thinking_enabled=_env_bool("PLANNER_THINKING_ENABLED", True),
-        planner_reasoning_effort=_env_str("PLANNER_REASONING_EFFORT", "low"),
+        planner_reasoning_effort=_env_str("PLANNER_REASONING_EFFORT", "low") or "low",
         planner_reasoning_passback=_env_str("PLANNER_REASONING_PASSBACK", "auto"),  # type: ignore[arg-type]
         planner_max_tool_rounds=_env_int("PLANNER_MAX_TOOL_ROUNDS", 5),
-        planner_max_tokens=_env_int("PLANNER_MAX_TOKENS", 0),
+        planner_max_tokens=_env_max_tokens("PLANNER_MAX_TOKENS", 3072),
         rom_path=_env_str("ROM_PATH", "./roms/pokemon_firered.gba"),
         emulator_backend=_env_str("EMULATOR_BACKEND", "auto"),  # type: ignore[arg-type]
         libretro_core_path=_env_str("LIBRETRO_CORE_PATH", ""),
@@ -200,7 +213,8 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         ai_mode=_env_str("AI_MODE", "auto"),  # type: ignore[arg-type]
         confidence_threshold=_env_float("CONFIDENCE_THRESHOLD", 0.35),
         needs_planner_threshold=_env_float("NEEDS_PLANNER_THRESHOLD", 0.60),
-        stuck_steps_threshold=_env_int("STUCK_STEPS_THRESHOLD", 6),
+        stuck_steps_threshold=_env_int("STUCK_STEPS_THRESHOLD", 4),
+        planner_cooldown_steps=_env_int("PLANNER_COOLDOWN_STEPS", 3),
         step_delay_seconds=_env_float("STEP_DELAY_SECONDS", 0.15),
         vision_scale=_env_int("VISION_SCALE", 2),
         vision_detail=_env_str("VISION_DETAIL", "high"),  # type: ignore[arg-type]
@@ -212,7 +226,7 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         video_stream_fps=_env_int("VIDEO_STREAM_FPS", 60),
         ffmpeg_bin=_env_str("FFMPEG_BIN", "ffmpeg"),
         async_dual_brain=_env_bool("ASYNC_DUAL_BRAIN", True),
-        async_continue_confidence=_env_float("ASYNC_CONTINUE_CONFIDENCE", 0.60),
+        async_continue_confidence=_env_float("ASYNC_CONTINUE_CONFIDENCE", 0.45),
         planner_stream=_env_bool("PLANNER_STREAM", True),
         autosave_enabled=_env_bool("AUTOSAVE_ENABLED", True),
         autosave_interval_steps=_env_int("AUTOSAVE_INTERVAL_STEPS", 50),

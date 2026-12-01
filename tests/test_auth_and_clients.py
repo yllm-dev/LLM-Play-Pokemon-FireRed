@@ -10,7 +10,7 @@ from ai.decisions_client import DecisionsClient, parse_usage_metrics
 from ai.http_client import create_openai_client
 from ai.models import QuestState, StepRecord
 from ai.planner_client import PlannerClient
-from config import Settings
+from config import Settings, load_settings
 from emulator.base import WramSnapshot
 from walkthrough.index import WalkthroughIndex
 
@@ -495,3 +495,179 @@ async def test_deepseek_reasoning_effort_low_and_disabled() -> None:
 
     assert captured[1]["thinking"] == {"type": "disabled"}
     assert "reasoning_effort" not in captured[1]
+
+    # 3. Blank planner_reasoning_effort="" (legacy `.env`) falls back to "low" on DeepSeek instead of high!
+    s_blank = Settings(
+        planner_base_url="https://api.deepseek.com",
+        planner_api_key="sk-fake",
+        planner_model="deepseek-flash",
+        planner_thinking_style="auto",
+        planner_reasoning_effort="",
+    )
+    c_blank = PlannerClient(s_blank, transport=httpx.MockTransport(handler))
+    try:
+        await c_blank.plan(
+            walkthrough=kb,
+            quest_state=QuestState(),
+            recent_steps=[],
+            wram=None,
+            enable_wram_probe=False,
+            trigger_reason="test_blank_effort",
+            image_b64="AAAA",
+            current_step=3,
+        )
+    finally:
+        await c_blank.aclose()
+
+    assert captured[2]["thinking"] == {"type": "enabled"}
+    assert captured[2]["reasoning_effort"] == "low"
+    assert captured[2]["max_tokens"] == 3072
+
+
+@pytest.mark.asyncio
+async def test_planner_max_tokens_unlimited_values_and_length_truncation_finalizer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Verify env parsing: unset/blank -> default 3072; 0 / -1 / "unlimited" / "none" -> 0 (unlimited)
+    monkeypatch.delenv("PLANNER_MAX_TOKENS", raising=False)
+    assert load_settings(env_file=None).planner_max_tokens == 3072
+
+    for unlimited_val in ("0", "-1", "unlimited", "none", "OFF"):
+        monkeypatch.setenv("PLANNER_MAX_TOKENS", unlimited_val)
+        assert load_settings(env_file=None).planner_max_tokens == 0
+
+    monkeypatch.setenv("PLANNER_MAX_TOKENS", "2048")
+    assert load_settings(env_file=None).planner_max_tokens == 2048
+
+    # 2. Verify planner_max_tokens=0 omits `max_tokens` from request payload
+    captured: list[dict[str, Any]] = []
+    call_idx = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if call_idx == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "c-unlim",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "deepseek-flash",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}],
+                },
+            )
+        if call_idx == 2:
+            # Simulate hitting max_tokens mid-reasoning (`finish_reason == "length"`, no tool_calls yet)
+            return httpx.Response(
+                200,
+                json={
+                    "id": "c-trunc",
+                    "object": "chat.completion",
+                    "created": 2,
+                    "model": "deepseek-flash",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "length",
+                            "message": {
+                                "role": "assistant",
+                                "reasoning_content": "Partial analysis: head east then north to exit room.",
+                                "content": "",
+                            },
+                        }
+                    ],
+                },
+            )
+        # Call 3: graceful non-thinking finalizer emits `update_quest_state` cleanly
+        return httpx.Response(
+            200,
+            json={
+                "id": "c-final",
+                "object": "chat.completion",
+                "created": 3,
+                "model": "deepseek-flash",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_recover",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "update_quest_state",
+                                        "arguments": json.dumps(
+                                            {
+                                                "chapter_id": "01_pallet_town_start",
+                                                "main_objective": "Head north",
+                                                "sub_goal": "Recovered quest state after length cap",
+                                                "done_when": "Exited current room",
+                                                "route_hints": ["Walk east then north"],
+                                                "hazards": ["Avoid wall"],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+        )
+
+    kb = WalkthroughIndex("./walkthrough/guides")
+
+    s_unlim = Settings(
+        planner_base_url="https://api.deepseek.com",
+        planner_api_key="sk-fake",
+        planner_model="deepseek-flash",
+        planner_max_tokens=0,
+    )
+    c_unlim = PlannerClient(s_unlim, transport=httpx.MockTransport(handler))
+    try:
+        await c_unlim.plan(
+            walkthrough=kb,
+            quest_state=QuestState(),
+            recent_steps=[],
+            wram=None,
+            enable_wram_probe=False,
+            trigger_reason="test_unlimited",
+            image_b64="AAAA",
+            current_step=1,
+        )
+    finally:
+        await c_unlim.aclose()
+    assert "max_tokens" not in captured[0]
+
+    # 3. Verify `finish_reason="length"` triggers fast non-thinking finalizer & recovers QuestState
+    s_cap = Settings(
+        planner_base_url="https://api.deepseek.com",
+        planner_api_key="sk-fake",
+        planner_model="deepseek-flash",
+        planner_max_tokens=3072,
+    )
+    c_cap = PlannerClient(s_cap, transport=httpx.MockTransport(handler))
+    try:
+        res = await c_cap.plan(
+            walkthrough=kb,
+            quest_state=QuestState(),
+            recent_steps=[],
+            wram=None,
+            enable_wram_probe=False,
+            trigger_reason="test_trunc_recover",
+            image_b64="AAAA",
+            current_step=2,
+        )
+    finally:
+        await c_cap.aclose()
+
+    assert captured[1]["max_tokens"] == 3072
+    assert captured[2]["thinking"] == {"type": "disabled"}
+    assert captured[2]["tool_choice"] == {"type": "function", "function": {"name": "update_quest_state"}}
+    assert res.updated_quest is not None
+    assert "Recovered quest state" in res.updated_quest.sub_goal

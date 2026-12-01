@@ -102,6 +102,7 @@ class BaseDecisionsClient(Protocol):
         enable_wram_probe: bool,
         image_b64: str,
         legal_actions: list[str] | None = None,
+        extra_context: str = "",
     ) -> DecisionResult: ...
 
     async def aclose(self) -> None: ...
@@ -134,6 +135,7 @@ class DecisionsClient:
         enable_wram_probe: bool,
         image_b64: str,
         legal_actions: list[str] | None = None,
+        extra_context: str = "",
     ) -> DecisionResult:
         payload = build_decisions_payload(
             model=self.settings.decisions_model,
@@ -147,6 +149,7 @@ class DecisionsClient:
             explicit_cache_breakpoint=self.settings.decisions_explicit_cache_breakpoint,
             prompt_cache_key=self.settings.decisions_prompt_cache_key,
             legal_actions=legal_actions,
+            extra_context=extra_context,
         )
         self.last_payload = payload
 
@@ -257,6 +260,7 @@ class MockDecisionsClient:
         enable_wram_probe: bool,
         image_b64: str,
         legal_actions: list[str] | None = None,
+        extra_context: str = "",
     ) -> DecisionResult:
         payload = build_decisions_payload(
             model="mock-gpt-6-luna",
@@ -267,6 +271,7 @@ class MockDecisionsClient:
             enable_wram_probe=enable_wram_probe,
             image_b64=image_b64,
             legal_actions=legal_actions,
+            extra_context=extra_context,
         )
         self.last_payload = payload
 

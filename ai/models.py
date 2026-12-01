@@ -46,6 +46,7 @@ class QuestState(BaseModel):
     chapter_id: str = "01_pallet_town_start"
     main_objective: str = "从真新镇出发，拿到御三家并击败尼比道馆小刚赢得首枚灰色徽章 (Boulder Badge)"
     sub_goal: str = "探索当前地图，按路线推进剧情与主线目标"
+    done_when: str = "进入下一张地图、队伍宝可梦或关键道具发生变化、或当前子目标达成"
     route_hints: list[str] = Field(
         default_factory=lambda: [
             "开局标题按 START/A 进入游戏；室内优先找到楼梯或门口向南走出",
@@ -130,14 +131,25 @@ class StepRecord(BaseModel):
     sys1_usage: TokenUsageMetrics = Field(default_factory=TokenUsageMetrics)
 
     def to_compact_line(self, include_wram: bool = True) -> str:
-        loc = ""
-        if include_wram and self.wram and self.wram.in_game:
-            loc = f" @ {self.wram.map_name}({self.wram.x},{self.wram.y})"
         outcome_tag = f" [{self.outcome}]" if self.outcome else ""
+        warn_tag = f" warn={','.join(self.diag_warnings)}" if self.diag_warnings else ""
         plan_tag = f" [PLAN:{self.planner_reason}]" if self.planner_triggered else ""
+        if include_wram:
+            if self.pre_pos or self.post_pos:
+                return (
+                    f"#{self.step}: scene={self.scene} | {self.pre_pos} --({self.action})--> "
+                    f"{self.post_pos}{outcome_tag} conf={self.confidence:.2f} "
+                    f"plan_p={self.needs_planner_prob:.2f}{warn_tag}{plan_tag}"
+                )
+            if self.wram and self.wram.in_game:
+                return (
+                    f"#{self.step}: scene={self.scene} action={self.action} "
+                    f"@ {self.wram.map_name}({self.wram.x},{self.wram.y}){outcome_tag} "
+                    f"conf={self.confidence:.2f} plan_p={self.needs_planner_prob:.2f}{warn_tag}{plan_tag}"
+                )
         return (
-            f"#{self.step}: scene={self.scene} action={self.action} "
-            f"conf={self.confidence:.2f} plan_p={self.needs_planner_prob:.2f}{loc}{outcome_tag}{plan_tag}"
+            f"#{self.step}: scene={self.scene} action={self.action}{outcome_tag} "
+            f"conf={self.confidence:.2f} plan_p={self.needs_planner_prob:.2f}{warn_tag}{plan_tag}"
         )
 
 

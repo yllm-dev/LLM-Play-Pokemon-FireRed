@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 
 import numpy as np
@@ -125,6 +126,24 @@ def compute_dhash(img: Image.Image, hash_size: int = 8) -> str:
     for val in diff.flatten():
         bits = (bits << 1) | int(bool(val))
     return f"{bits:016x}"
+
+
+def compute_ui_signature(img: Image.Image) -> str:
+    """Compute a fast 4x4-pixel-block UI signature sensitive to tiny GBA menu cursors (`▶`).
+
+    Standard 8x8 dHash downsamples 240x160 to 9x8 blocks (26x20 px each), which can miss a 6x8
+    menu selection arrow moving between Yes/No rows. Pooling onto a 40x60 grid of 4x4 native GBA
+    pixels (half-tile Nyquist resolution) quantized into 24-level luminance buckets detects every
+    cursor move cleanly while staying immune to minor 1-shade color pulses.
+    """
+    rgb_img = img.convert("RGB")
+    if rgb_img.size != (GBA_WIDTH, GBA_HEIGHT):
+        rgb_img = rgb_img.resize((GBA_WIDTH, GBA_HEIGHT), Image.Resampling.NEAREST)
+    arr = np.asarray(rgb_img, dtype=np.uint16)
+    lum = (arr[:, :, 0] * 77 + arr[:, :, 1] * 150 + arr[:, :, 2] * 29) >> 8
+    blocks = lum.reshape(GBA_HEIGHT // 4, 4, GBA_WIDTH // 4, 4).mean(axis=(1, 3))
+    quantized = (blocks // 24).astype(np.uint8)
+    return hashlib.blake2b(quantized.tobytes(), digest_size=8).hexdigest()
 
 
 def compute_frame_diff(frame_a: np.ndarray, frame_b: np.ndarray) -> float:

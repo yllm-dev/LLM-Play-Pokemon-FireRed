@@ -128,6 +128,7 @@ class PlannerClient:
         total_usage = TokenUsageMetrics()
         final_summary = ""
         rounds_used = 0
+        last_finish_reason = ""
 
         t0 = time.perf_counter()
 
@@ -144,8 +145,8 @@ class PlannerClient:
             if self.settings.planner_max_tokens > 0:
                 req_kwargs["max_tokens"] = self.settings.planner_max_tokens
 
-            effort = (self.settings.planner_reasoning_effort or "").strip().lower()
-            thinking_off = (not self.settings.planner_thinking_enabled) or effort in {
+            raw_effort = (self.settings.planner_reasoning_effort or "").strip().lower()
+            thinking_off = (not self.settings.planner_thinking_enabled) or raw_effort in {
                 "disabled",
                 "none",
                 "off",
@@ -156,13 +157,13 @@ class PlannerClient:
                     req_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
                 else:
                     req_kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
-                    if effort:
-                        req_kwargs["reasoning_effort"] = effort
-            elif thinking_style == "openai" and not thinking_off and effort:
-                req_kwargs["reasoning_effort"] = effort
+                    effort = raw_effort or "low"
+                    req_kwargs["reasoning_effort"] = effort
+            elif thinking_style == "openai" and not thinking_off and raw_effort:
+                req_kwargs["reasoning_effort"] = raw_effort
 
             if use_stream:
-                content_str, rc, serialized_tcs, round_usage = await self._run_streaming_round(
+                content_str, rc, serialized_tcs, round_usage, finish_reason = await self._run_streaming_round(
                     req_kwargs=req_kwargs,
                     prior_reasoning="\n\n".join(accumulated_reasoning),
                     tool_traces=tool_traces,
@@ -172,11 +173,14 @@ class PlannerClient:
             else:
                 resp = await self.managed.client.chat.completions.create(**req_kwargs)
                 round_usage = parse_usage_metrics(getattr(resp, "usage", None))
-                msg = resp.choices[0].message
+                choice0 = resp.choices[0]
+                finish_reason = str(getattr(choice0, "finish_reason", "") or "")
+                msg = choice0.message
                 rc = _extract_reasoning_content(msg)
                 content_str = msg.content or ""
                 serialized_tcs = _serialize_tool_calls(getattr(msg, "tool_calls", None) or [])
 
+            last_finish_reason = finish_reason
             total_usage.input_tokens += round_usage.input_tokens
             total_usage.output_tokens += round_usage.output_tokens
             total_usage.cached_tokens += round_usage.cached_tokens
@@ -213,6 +217,16 @@ class PlannerClient:
                 except json.JSONDecodeError:
                     parsed_args = {}
 
+                if finish_reason == "length" and fn_name == "update_quest_state" and not parsed_args:
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": str(tc.get("id", "")),
+                            "content": json.dumps({"error": "truncated_arguments"}),
+                        }
+                    )
+                    continue
+
                 result_text, snippet, maybe_quest = self._dispatch_tool(
                     fn_name=fn_name,
                     args=parsed_args,
@@ -243,6 +257,73 @@ class PlannerClient:
             if on_update is not None:
                 await on_update("\n\n".join(accumulated_reasoning), tool_traces, retrieved_snippets)
 
+        # Graceful truncation recovery: if `max_tokens` cut off thinking before `update_quest_state`,
+        # run one fast non-thinking finalizer turn so the partial reasoning still yields a QuestState.
+        if updated_quest is None and last_finish_reason == "length":
+            partial_notes = ("\n\n".join(accumulated_reasoning))[-1500:]
+            finalize_messages = list(messages[:2]) + [
+                {
+                    "role": "user",
+                    "content": (
+                        "Thinking token budget reached. Immediately call `update_quest_state` "
+                        f"with concise parameters based on your analysis below:\n\n{partial_notes}"
+                    ),
+                }
+            ]
+            finalize_kwargs: dict[str, Any] = {
+                "model": self.settings.planner_model,
+                "messages": finalize_messages,
+                "tools": PLANNER_TOOLS,
+                "tool_choice": {"type": "function", "function": {"name": "update_quest_state"}},
+                "max_tokens": 512,
+            }
+            if thinking_style == "deepseek":
+                finalize_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+            try:
+                rounds_used += 1
+                f_resp = await self.managed.client.chat.completions.create(**finalize_kwargs)
+                f_usage = parse_usage_metrics(getattr(f_resp, "usage", None))
+                total_usage.input_tokens += f_usage.input_tokens
+                total_usage.output_tokens += f_usage.output_tokens
+                total_usage.cached_tokens += f_usage.cached_tokens
+                total_usage.cache_write_tokens += f_usage.cache_write_tokens
+                total_usage.total_tokens += f_usage.total_tokens
+
+                f_msg = f_resp.choices[0].message
+                f_tcs = _serialize_tool_calls(getattr(f_msg, "tool_calls", None) or [])
+                for tc in f_tcs:
+                    fn_obj = tc.get("function") or {}
+                    fn_name = str(fn_obj.get("name", ""))
+                    raw_args = str(fn_obj.get("arguments") or "{}")
+                    try:
+                        parsed_args = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        parsed_args = {}
+                    if not parsed_args:
+                        continue
+                    result_text, snippet, maybe_quest = self._dispatch_tool(
+                        fn_name=fn_name,
+                        args=parsed_args,
+                        walkthrough=walkthrough,
+                        current_quest=updated_quest or quest_state,
+                        current_step=current_step,
+                    )
+                    if snippet:
+                        retrieved_snippets.append(snippet)
+                    if maybe_quest is not None:
+                        updated_quest = maybe_quest
+                    tool_traces.append(
+                        ToolCallTrace(
+                            name=fn_name,
+                            arguments=parsed_args,
+                            result_preview=result_text[:280],
+                        )
+                    )
+                if not final_summary and f_msg.content:
+                    final_summary = str(f_msg.content).strip()
+            except Exception:
+                pass
+
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return PlannerResult(
             trigger_reason=trigger_reason,
@@ -265,7 +346,7 @@ class PlannerClient:
         tool_traces: list[ToolCallTrace],
         retrieved_snippets: list[str],
         on_update: ThinkingCallback | None,
-    ) -> tuple[str, str | None, list[dict[str, Any]], TokenUsageMetrics]:
+    ) -> tuple[str, str | None, list[dict[str, Any]], TokenUsageMetrics, str]:
         """Stream SSE chunks from Chat Completions so `reasoning_content` scrolls live in the UI."""
         try:
             stream = await self.managed.client.chat.completions.create(
@@ -281,6 +362,7 @@ class PlannerClient:
         reasoning_parts: list[str] = []
         tc_builders: dict[int, dict[str, Any]] = {}
         usage = TokenUsageMetrics()
+        finish_reason = ""
         last_emit = 0.0
 
         async for chunk in stream:
@@ -291,6 +373,8 @@ class PlannerClient:
             choices = getattr(chunk, "choices", None) or []
             if not choices:
                 continue
+            if getattr(choices[0], "finish_reason", None):
+                finish_reason = str(choices[0].finish_reason)
             delta = choices[0].delta
 
             rc_piece = _extract_reasoning_content(delta)
@@ -330,7 +414,7 @@ class PlannerClient:
 
         serialized_tcs = [tc_builders[i] for i in sorted(tc_builders)]
         full_reasoning = "".join(reasoning_parts) if reasoning_parts else None
-        return "".join(content_parts), full_reasoning, serialized_tcs, usage
+        return "".join(content_parts), full_reasoning, serialized_tcs, usage, finish_reason
 
     def _dispatch_tool(
         self,
@@ -364,6 +448,7 @@ class PlannerClient:
                 chapter_id=str(args.get("chapter_id") or current_quest.chapter_id),
                 main_objective=str(args.get("main_objective") or current_quest.main_objective),
                 sub_goal=str(args.get("sub_goal") or current_quest.sub_goal),
+                done_when=str(args.get("done_when") or current_quest.done_when),
                 route_hints=[str(x) for x in (args.get("route_hints") or current_quest.route_hints)],
                 hazards=[str(x) for x in (args.get("hazards") or current_quest.hazards)],
                 battle_notes=str(args.get("battle_notes") or current_quest.battle_notes),
@@ -454,6 +539,7 @@ class MockPlannerClient:
             chapter_id=chapter_id,
             main_objective="通关火红前期主线并击败尼比道馆小刚赢得灰色徽章 (Boulder Badge)",
             sub_goal=sub_goals.get(map_name, f"在 {map_name} 按攻略指引继续向主线目标推进"),
+            done_when=f"离开 `{map_name}` 进入下一张地图、获得新徽章/宝可梦或当前目标达成",
             route_hints=[
                 f"当前区域 `{map_name}`：对齐中心坐标 x=7 后稳步向北 (`UP`) 推进",
                 "若前方为树墙或NPC阻挡，先向左右绕行 1 格再继续北上",
