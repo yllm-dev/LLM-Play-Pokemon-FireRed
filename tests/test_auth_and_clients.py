@@ -523,6 +523,26 @@ async def test_deepseek_reasoning_effort_low_and_disabled() -> None:
     assert captured[2]["reasoning_effort"] == "low"
     assert captured[2]["max_tokens"] == 3072
 
+    # 4. Adaptive escalation: `stuck_*` trigger with `low` effort bumps to `medium` for that recovery call
+    c_stuck = PlannerClient(s_low, transport=httpx.MockTransport(handler))
+    try:
+        await c_stuck.plan(
+            walkthrough=kb,
+            quest_state=QuestState(),
+            recent_steps=[],
+            wram=None,
+            enable_wram_probe=False,
+            trigger_reason="stuck_coord_oscillation(4_steps)",
+            image_b64="AAAA",
+            current_step=4,
+            extra_context="Self-explored on current map — confirmed solid obstacle tiles: [(10,1)]",
+        )
+    finally:
+        await c_stuck.aclose()
+
+    assert captured[3]["reasoning_effort"] == "medium"
+    assert "confirmed solid obstacle tiles: [(10,1)]" in captured[3]["messages"][1]["content"][0]["text"]
+
 
 @pytest.mark.asyncio
 async def test_planner_max_tokens_unlimited_values_and_length_truncation_finalizer(

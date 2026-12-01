@@ -5,10 +5,12 @@ import re
 import shutil
 from pathlib import Path
 
+import numpy as np
 import pytest
+from PIL import Image
 
 from ai.decisions_client import MockDecisionsClient
-from ai.loop import DualBrainLoop, StuckDetector, compute_call_cost_usd
+from ai.loop import DualBrainLoop, StuckDetector, _outer_screen_changed, compute_call_cost_usd
 from ai.models import DecisionResult, PlannerResult, QuestState, StepRecord, TokenUsageMetrics
 from ai.planner_client import MockPlannerClient
 from ai.prompts import build_decisions_payload
@@ -618,24 +620,37 @@ async def test_async_hold_for_plan_coalesces_without_wasting_decisions_calls_and
 
 
 class _MapEchoSlowPlanner:
-    """Returns a plan tagged with the WRAM map name seen at trigger time after `delay_sec`."""
+    """Returns a plan tagged with the pure-screen VisualOdometry area seen at trigger time after `delay_sec`."""
 
     def __init__(self, delay_sec: float = 0.18) -> None:
         self.delay_sec = delay_sec
         self.started_maps: list[str] = []
 
-    async def plan(self, *, trigger_reason: str, wram: WramSnapshot | None, current_step: int, **_kwargs) -> PlannerResult:
-        mname = wram.map_name if wram and wram.in_game else "Unknown"
-        self.started_maps.append(mname)
+    async def plan(
+        self,
+        *,
+        trigger_reason: str,
+        wram: WramSnapshot | None,
+        current_step: int,
+        extra_context: str = "",
+        **_kwargs,
+    ) -> PlannerResult:
+        # Iron Law: Planner MUST NEVER receive WRAM snapshots!
+        assert wram is None
+        m = re.search(r"\((area_\d+)\)", extra_context)
+        if not m:
+            m = re.search(r"->(area_\d+)", trigger_reason)
+        area_id = m.group(1) if m else "unknown_area"
+        self.started_maps.append(area_id)
         await asyncio.sleep(self.delay_sec)
         return PlannerResult(
             trigger_reason=trigger_reason,
-            reasoning_content=f"Planned for {mname}",
-            final_summary=f"Plan for {mname}",
+            reasoning_content=f"Planned for {area_id}",
+            final_summary=f"Plan for {area_id}",
             updated_quest=QuestState(
-                chapter_id="02_route1_viridian_parcel" if mname == "Route 1" else "01_pallet_town_start",
-                sub_goal=f"Active objective for {mname}",
-                done_when=f"Leave {mname}",
+                chapter_id="02_route1_viridian_parcel" if area_id == "area_2" else "01_pallet_town_start",
+                sub_goal=f"Active objective for {area_id}",
+                done_when=f"Leave {area_id}",
                 updated_at_step=current_step,
             ),
             usage=TokenUsageMetrics(input_tokens=800, cached_tokens=700, output_tokens=80),
@@ -672,23 +687,25 @@ async def test_async_map_transition_preempts_stale_planner_without_clobbering_ne
         async_planner=True,
     )
     try:
-        # Step 1 on Pallet Town launches async cold_start planner AND moves UP into Route 1 warp!
+        # Step 1 on area_1 launches async cold_start planner AND moves UP into Route 1 warp -> area_2!
         r1 = await loop.step_once()
         assert r1.planner_triggered and r1.planner_reason == "cold_start"
         assert r1.outcome == "WARPED"
         assert emu.map_id == "route_1"
+        assert loop.odometry.pose.area_id == "area_2"
 
-        # Step 2 arrives on Route 1 while the Pallet Town planner is still running ->
-        # MUST preempt the stale Pallet Town task and launch a fresh Route 1 plan!
+        # Step 2 arrives on area_2 while the area_1 planner is still running ->
+        # MUST preempt the stale area_1 task, hold for the fresh area_2 plan, and launch area_2 plan!
         r2 = await loop.step_once()
         assert r2.planner_triggered and "map_transition" in r2.planner_reason
+        assert r2.outcome == "HOLD_FOR_PLAN"
 
-        # Wait for the new Route 1 planner to complete; verify Pallet Town did NOT clobber Route 1!
+        # Wait for the new area_2 planner to complete; verify area_1 did NOT clobber area_2!
         await asyncio.sleep(0.28)
         assert loop.planner_active is False
-        assert "Route 1" in loop.quest_state.sub_goal
-        assert "Pallet Town" not in loop.quest_state.sub_goal
-        assert planner.started_maps == ["Pallet Town", "Route 1"]
+        assert "area_2" in loop.quest_state.sub_goal
+        assert "area_1" not in loop.quest_state.sub_goal
+        assert planner.started_maps == ["area_1", "area_2"]
     finally:
         await loop.aclose()
 
@@ -740,6 +757,257 @@ async def test_manhattan_diagonal_tie_does_not_falsely_trigger_low_confidence_or
         assert r2.outcome == "MOVED"
         assert r2.planner_triggered is False
         assert slow_planner.calls == 1
+
+        # Conversely, a 180-degree OPPOSITE split (UP 35% vs DOWN 35%) indicates confusion, NOT a diagonal tie!
+        opposite_split = DecisionResult(
+            scene="overworld",
+            action="DOWN",
+            action_confidence=0.22,
+            needs_planner_prob=0.10,
+            action_probabilities={"DOWN": 0.35, "UP": 0.35, "LEFT": 0.15, "RIGHT": 0.15},
+        )
+        assert DualBrainLoop._is_confident_grid_move(opposite_split) is False
     finally:
         await loop.aclose()
+
+
+class _YesNoMenuEmulator(MockGbaEmulator):
+    """Minimal 2-row Yes/No menu emulator (`row=0` Yes, `row=1` No) for testing UI boundary reflexes."""
+
+    def __init__(self, saves_dir: Path) -> None:
+        super().__init__(saves_dir=saves_dir)
+        self.cursor_row = 0
+        self.confirmed_row: int | None = None
+
+    def get_frame_image(self) -> Image.Image:
+        arr = np.full((160, 240, 3), 248, dtype=np.uint8)
+        if self.confirmed_row is None:
+            y0 = 72 if self.cursor_row == 0 else 88
+            arr[y0 : y0 + 8, 176:182, :] = 16
+        else:
+            arr[40:120, 40:200, :] = 100
+        return Image.fromarray(arr, mode="RGB")
+
+    def execute_action(self, action: str, scene_hint: str = "overworld", speed_multiplier: float = 1.0) -> int:
+        _ = (scene_hint, speed_multiplier)
+        act = action.upper()
+        self.last_action = act
+        if self.confirmed_row is None:
+            if act == "DOWN":
+                self.cursor_row = min(1, self.cursor_row + 1)
+            elif act == "UP":
+                self.cursor_row = max(0, self.cursor_row - 1)
+            elif act == "A":
+                self.confirmed_row = self.cursor_row
+            elif act == "B":
+                self.confirmed_row = 1
+        return 10
+
+
+@pytest.mark.asyncio
+async def test_ui_boundary_reflex_prevents_down_up_ping_pong_on_two_row_choice_box(tmp_path: Path) -> None:
+    settings = Settings(
+        ai_mode="mock",
+        emulator_backend="mock",
+        saves_dir=tmp_path / "saves",
+        planner_cooldown_steps=5,
+    )
+    emu = _YesNoMenuEmulator(saves_dir=settings.saves_dir)
+    kb = WalkthroughIndex("./walkthrough/guides")
+
+    # System 1 repeatedly proposes DOWN (70%) with UP (21%) as #2 and A (9%) as #3 —
+    # reproducing the exact `#0178..#0182` Yes/No cursor bounce scenario!
+    script = [
+        # Step 1: cursor at row 0 (Yes) -> DOWN moves cursor to row 1 (No) [VISUAL_ADVANCE]
+        DecisionResult(
+            scene="dialog",
+            action="DOWN",
+            action_confidence=0.80,
+            needs_planner_prob=0.10,
+            action_probabilities={"DOWN": 0.80, "UP": 0.12, "A": 0.08},
+            usage=TokenUsageMetrics(input_tokens=1000, cached_tokens=920),
+        ),
+        # Step 2: cursor ALREADY at row 1 (No) -> DOWN hits exact pixel-identical bottom boundary [VISUAL_STATIC]
+        DecisionResult(
+            scene="dialog",
+            action="DOWN",
+            action_confidence=0.74,
+            needs_planner_prob=0.10,
+            action_probabilities={"DOWN": 0.74, "UP": 0.17, "A": 0.09},
+            usage=TokenUsageMetrics(input_tokens=1000, cached_tokens=920),
+        ),
+        # Step 3: reflex MUST mask BOTH clamped DOWN AND bounce-back UP -> selects A immediately!
+        DecisionResult(
+            scene="dialog",
+            action="DOWN",
+            action_confidence=0.70,
+            needs_planner_prob=0.10,
+            action_probabilities={"DOWN": 0.70, "UP": 0.21, "A": 0.09},
+            usage=TokenUsageMetrics(input_tokens=1000, cached_tokens=920),
+        ),
+    ]
+    loop = DualBrainLoop(
+        settings=settings,
+        emulator=emu,
+        walkthrough=kb,
+        decisions_client=_ScriptedDecisionsClient(script),
+        planner_client=MockPlannerClient(settings),
+    )
+    try:
+        r1 = await loop.step_once()
+        assert r1.action == "DOWN" and r1.outcome == "VISUAL_ADVANCE"
+        assert emu.cursor_row == 1
+
+        r2 = await loop.step_once()
+        assert r2.action == "DOWN" and r2.outcome == "VISUAL_STATIC"
+        assert emu.cursor_row == 1
+
+        # Step 3 MUST NOT bounce UP to row 0 — must confirm row 1 with A!
+        r3 = await loop.step_once()
+        assert r3.action == "A"
+        assert any("ui_noop_masked(DOWN->A)" in w for w in r3.diag_warnings)
+        assert emu.confirmed_row == 1
+    finally:
+        await loop.aclose()
+
+
+@pytest.mark.asyncio
+async def test_needs_planner_defers_across_confident_dialog_narration_until_overworld(tmp_path: Path) -> None:
+    settings = Settings(
+        ai_mode="mock",
+        emulator_backend="mock",
+        saves_dir=tmp_path / "saves",
+        needs_planner_threshold=0.60,
+        planner_cooldown_steps=0,
+    )
+    emu = MockGbaEmulator(saves_dir=settings.saves_dir)
+    kb = WalkthroughIndex("./walkthrough/guides")
+
+    script = [
+        # Step 1 (cold_start): overworld
+        DecisionResult(
+            scene="overworld",
+            action="UP",
+            action_confidence=0.90,
+            needs_planner_prob=0.10,
+            action_probabilities={"UP": 0.90, "DOWN": 0.10},
+            usage=TokenUsageMetrics(input_tokens=1000, cached_tokens=920),
+        ),
+        # Step 2: confident plain narration `dialog(A, conf=0.92)` with high needs_planner (0.95) -> DEFERRED!
+        DecisionResult(
+            scene="dialog",
+            action="A",
+            action_confidence=0.92,
+            needs_planner_prob=0.95,
+            action_probabilities={"A": 0.95, "B": 0.05},
+            usage=TokenUsageMetrics(input_tokens=1000, cached_tokens=920),
+        ),
+        # Step 3: returned to overworld -> deferred wakeup fires cleanly right when dialog ends!
+        DecisionResult(
+            scene="overworld",
+            action="UP",
+            action_confidence=0.88,
+            needs_planner_prob=0.15,
+            action_probabilities={"UP": 0.88, "DOWN": 0.12},
+            usage=TokenUsageMetrics(input_tokens=1000, cached_tokens=920),
+        ),
+        # Step 3 re-decide after sync planner
+        DecisionResult(
+            scene="overworld",
+            action="UP",
+            action_confidence=0.90,
+            needs_planner_prob=0.10,
+            action_probabilities={"UP": 0.90, "DOWN": 0.10},
+            usage=TokenUsageMetrics(input_tokens=1000, cached_tokens=920),
+        ),
+    ]
+    loop = DualBrainLoop(
+        settings=settings,
+        emulator=emu,
+        walkthrough=kb,
+        decisions_client=_ScriptedDecisionsClient(script),
+        planner_client=MockPlannerClient(settings),
+    )
+    try:
+        r1 = await loop.step_once()
+        assert r1.planner_triggered and r1.planner_reason == "cold_start"
+
+        r2 = await loop.step_once()
+        assert r2.scene == "dialog" and r2.action == "A"
+        assert r2.planner_triggered is False
+        assert loop._deferred_planner_reason is not None
+
+        r3 = await loop.step_once()
+        assert r3.scene == "overworld"
+        assert r3.planner_triggered is True
+        assert "deferred_after_dialog_needs_planner" in r3.planner_reason
+    finally:
+        await loop.aclose()
+
+
+def test_outer_screen_changed_ignores_player_hat_and_wandering_npcs() -> None:
+    base = np.full((160, 240, 3), 210, dtype=np.uint8)
+    moved_minor = base.copy()
+    # 1. Player rotates hat + body inside [64:96, 112:128]
+    moved_minor[66:94, 112:128, :] = [220, 40, 40]
+    # 2. Two wandering background NPCs (16x24 each) step elsewhere on screen
+    moved_minor[112:136, 48:64, :] = [60, 140, 60]
+    moved_minor[128:152, 80:96, :] = [40, 80, 160]
+    assert _outer_screen_changed(Image.fromarray(base), Image.fromarray(moved_minor)) is False
+
+    # 3. Genuine camera scroll / cutscene dialog box covering bottom 48px (45 tiles) -> True
+    cutscene = base.copy()
+    cutscene[112:160, :, :] = 32
+    assert _outer_screen_changed(Image.fromarray(base), Image.fromarray(cutscene)) is True
+
+
+@pytest.mark.asyncio
+async def test_pause_cancels_active_background_planner(tmp_path: Path) -> None:
+    settings = Settings(
+        ai_mode="mock",
+        emulator_backend="mock",
+        saves_dir=tmp_path / "saves",
+        async_dual_brain=True,
+    )
+    emu = MockGbaEmulator(saves_dir=settings.saves_dir)
+    kb = WalkthroughIndex("./walkthrough/guides")
+    slow_planner = _SlowPlannerClient(delay_sec=1.0)
+    loop = DualBrainLoop(
+        settings=settings,
+        emulator=emu,
+        walkthrough=kb,
+        decisions_client=MockDecisionsClient(settings),
+        planner_client=slow_planner,
+        async_planner=True,
+    )
+    try:
+        await loop.step_once()
+        assert loop.planner_active is True
+        assert loop._is_planner_running() is True
+
+        # Clicking Pause immediately cancels the background System 2 task!
+        loop.set_paused(True)
+        await asyncio.sleep(0.02)
+        assert loop.paused is True
+        assert loop.planner_active is False
+        assert loop._is_planner_running() is False
+    finally:
+        await loop.aclose()
+
+
+def test_blocked_step_compact_line_and_self_explored_occupancy_memory() -> None:
+    rec = StepRecord(
+        step=95,
+        scene="overworld",
+        action="UP",
+        confidence=0.39,
+        needs_planner_prob=0.0,
+        pre_pos="Player's House 2F@(10,2)",
+        post_pos="Player's House 2F@(10,2)",
+        outcome="BLOCKED",
+        wram=WramSnapshot(in_game=True, map_group=4, map_num=1, map_name="Player's House 2F", x=10, y=2),
+    )
+    line = rec.to_compact_line(include_wram=True)
+    assert "tile (10,1) is solid obstacle" in line
+    assert "player still at (10,2)" in line
 

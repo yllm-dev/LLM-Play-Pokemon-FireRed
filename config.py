@@ -9,6 +9,8 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 EmulatorBackendKind = Literal["auto", "libretro", "pymgba", "mock"]
+GameAdapterKind = Literal["auto", "firered", "hoenn", "pure_vision"]
+HarnessNavModeKind = Literal["mechanical", "supervised"]
 AiModeKind = Literal["auto", "live", "mock"]
 ThinkingStyleKind = Literal["auto", "deepseek", "openai", "none"]
 ReasoningPassbackKind = Literal["auto", "always", "strip"]
@@ -79,10 +81,15 @@ class Settings(BaseModel):
     # Emulator & Paths
     rom_path: str = Field(default="./roms/pokemon_firered.gba")
     emulator_backend: EmulatorBackendKind = Field(default="auto")
+    game_adapter: GameAdapterKind = Field(default="auto")
+    harness_nav_mode: HarnessNavModeKind = Field(default="mechanical")
+    player_name: str = Field(default="jasl")
     libretro_core_path: str = Field(default="")
     saves_dir: Path = Field(default=Path("./saves"))
     recordings_dir: Path = Field(default=Path("./recordings"))
     walkthrough_dir: Path = Field(default=Path("./walkthrough/guides"))
+    mechanics_dir: Path = Field(default=Path("./walkthrough/mechanics"))
+    enable_walkthrough: bool = Field(default=True)
 
     # Dual-Brain Loop & Vision
     ai_mode: AiModeKind = Field(default="auto")
@@ -94,7 +101,10 @@ class Settings(BaseModel):
     vision_scale: int = Field(default=2, ge=1, le=4)
     vision_detail: VisionDetailKind = Field(default="high")
     enable_grid_overlay: bool = Field(default=True)
-    enable_wram_probe: bool = Field(default=True)
+    # AI Iron Law: AI/Harness strictly use Screen-Only pixels + Controller-Only output (NEVER WRAM).
+    # `enable_wram_probe` defaults to False; `spectator_wram_hud` is strictly for passive OBS viewer scoreboard.
+    enable_wram_probe: bool = Field(default=False)
+    spectator_wram_hud: bool = Field(default=True)
 
     # Web Studio & Recorder
     studio_host: str = Field(default="127.0.0.1")
@@ -206,10 +216,15 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         planner_max_tokens=_env_max_tokens("PLANNER_MAX_TOKENS", 3072),
         rom_path=_env_str("ROM_PATH", "./roms/pokemon_firered.gba"),
         emulator_backend=_env_str("EMULATOR_BACKEND", "auto"),  # type: ignore[arg-type]
+        game_adapter=_env_str("GAME_ADAPTER", "auto"),  # type: ignore[arg-type]
+        harness_nav_mode=_env_str("HARNESS_NAV_MODE", "mechanical"),  # type: ignore[arg-type]
+        player_name=(_env_str("PLAYER_NAME", "jasl") or "jasl")[:7],
         libretro_core_path=_env_str("LIBRETRO_CORE_PATH", ""),
         saves_dir=Path(_env_str("SAVES_DIR", "./saves")),
         recordings_dir=Path(_env_str("RECORDINGS_DIR", "./recordings")),
         walkthrough_dir=Path(_env_str("WALKTHROUGH_DIR", "./walkthrough/guides")),
+        mechanics_dir=Path(_env_str("MECHANICS_DIR", "./walkthrough/mechanics")),
+        enable_walkthrough=_env_bool("ENABLE_WALKTHROUGH", True),
         ai_mode=_env_str("AI_MODE", "auto"),  # type: ignore[arg-type]
         confidence_threshold=_env_float("CONFIDENCE_THRESHOLD", 0.35),
         needs_planner_threshold=_env_float("NEEDS_PLANNER_THRESHOLD", 0.60),
@@ -219,7 +234,8 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         vision_scale=_env_int("VISION_SCALE", 2),
         vision_detail=_env_str("VISION_DETAIL", "high"),  # type: ignore[arg-type]
         enable_grid_overlay=_env_bool("ENABLE_GRID_OVERLAY", True),
-        enable_wram_probe=_env_bool("ENABLE_WRAM_PROBE", True),
+        enable_wram_probe=_env_bool("ENABLE_WRAM_PROBE", False),
+        spectator_wram_hud=_env_bool("SPECTATOR_WRAM_HUD", True),
         studio_host=_env_str("STUDIO_HOST", "127.0.0.1"),
         studio_port=_env_int("STUDIO_PORT", 8000),
         recording_fps=_env_int("RECORDING_FPS", 60),

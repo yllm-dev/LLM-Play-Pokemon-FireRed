@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -28,11 +29,16 @@ def upscale_nearest(img: Image.Image, scale: int = 2) -> Image.Image:
     )
 
 
-def draw_overworld_grid(img: Image.Image, scale: int = 2) -> Image.Image:
+def draw_overworld_grid(
+    img: Image.Image,
+    scale: int = 2,
+    affordances: dict[str, Any] | None = None,
+) -> Image.Image:
     """Overlay a lightweight semi-transparent 16x16 tile coordinate grid centered on player `(0,0)`.
 
-    Highlights the player cell `(0,0)` and annotates adjacent directional steps `U`, `D`, `L`, `R`
-    plus relative `(dx, dy)` tile coordinates to significantly improve VLM spatial pathfinding.
+    Highlights the player cell `(0,0)`, annotates adjacent directional steps `U`, `D`, `L`, `R`,
+    and optionally renders learned topological affordances (visited trail dots, blocked `X` markers,
+    known warp `W` badges, and active A* path breadcrumbs).
     """
     base = upscale_nearest(img, scale=scale).convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
@@ -50,34 +56,110 @@ def draw_overworld_grid(img: Image.Image, scale: int = 2) -> Image.Image:
         y = row * tile_px
         draw.line([(0, y), (base.width, y)], fill=line_color, width=1)
 
-    # Highlight player center tile (0, 0)
+    aff = affordances or {}
+    blocked_dirs = {str(d).upper() for d in aff.get("blocked_dirs", [])}
+    temp_blocked_dirs = {str(d).upper() for d in aff.get("temp_blocked_dirs", [])}
+
+    # Paint subtle green trail dots on previously visited tiles
+    for dx, dy in aff.get("visited", []):
+        col = PLAYER_TILE_COL + int(dx)
+        row = PLAYER_TILE_ROW + int(dy)
+        if 0 <= col < GRID_COLS and 0 <= row < GRID_ROWS:
+            tx = col * tile_px
+            ty = row * tile_px
+            r = max(2, scale)
+            draw.ellipse(
+                [tx + tile_px - r * 3, ty + tile_px - r * 3, tx + tile_px - r, ty + tile_px - r],
+                fill=(52, 211, 153, 175),
+            )
+
+    # Paint subtle crimson X corners on known solid obstacle tiles
+    for dx, dy in aff.get("blocked_tiles", []):
+        col = PLAYER_TILE_COL + int(dx)
+        row = PLAYER_TILE_ROW + int(dy)
+        if 0 <= col < GRID_COLS and 0 <= row < GRID_ROWS:
+            tx = col * tile_px
+            ty = row * tile_px
+            draw.rectangle(
+                [tx + 2, ty + 2, tx + tile_px - 3, ty + tile_px - 3],
+                fill=(239, 68, 68, 28),
+                outline=(248, 113, 113, 165),
+                width=1,
+            )
+
+    # Paint violet W corner tags on known doorway/stairs warp tiles
+    for dx, dy in aff.get("warps", []):
+        col = PLAYER_TILE_COL + int(dx)
+        row = PLAYER_TILE_ROW + int(dy)
+        if 0 <= col < GRID_COLS and 0 <= row < GRID_ROWS:
+            tx = col * tile_px
+            ty = row * tile_px
+            draw.rectangle(
+                [tx + 1, ty + 1, tx + tile_px - 2, ty + tile_px - 2],
+                outline=(192, 132, 252, 235),
+                width=max(1, scale),
+            )
+            draw.rectangle([tx + tile_px - 11, ty + 2, tx + tile_px - 2, ty + 12], fill=(59, 7, 100, 215))
+            draw.text((tx + tile_px - 9, ty + 2), "W", fill=(233, 213, 255, 255), font=font)
+
+    # Paint cyan trajectory dots along active A* planned path
+    for dx, dy in aff.get("planned_path", []):
+        col = PLAYER_TILE_COL + int(dx)
+        row = PLAYER_TILE_ROW + int(dy)
+        if 0 <= col < GRID_COLS and 0 <= row < GRID_ROWS:
+            cx = col * tile_px + tile_px // 2
+            cy = row * tile_px + tile_px // 2
+            r = max(3, scale + 1)
+            draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(34, 211, 238, 185), outline=(255, 255, 255, 220))
+
+    # Highlight player center tile (0, 0) with light fill & high-contrast corner tag
     cx0 = PLAYER_TILE_COL * tile_px
     cy0 = PLAYER_TILE_ROW * tile_px
     draw.rectangle(
         [cx0 + 1, cy0 + 1, cx0 + tile_px - 2, cy0 + tile_px - 2],
-        fill=(255, 209, 102, 45),
+        fill=(255, 209, 102, 18),
         outline=(255, 209, 102, 235),
         width=max(2, scale),
     )
-    draw.text((cx0 + 3, cy0 + 2), "0,0", fill=(255, 238, 150, 245), font=font)
+    draw.rectangle([cx0 + 2, cy0 + 2, cx0 + 22, cy0 + 12], fill=(8, 12, 20, 195))
+    draw.text((cx0 + 3, cy0 + 2), "0,0", fill=(255, 238, 150, 250), font=font)
 
-    # Annotate immediate cardinal directions U/D/L/R
+    # Annotate immediate cardinal directions U/D/L/R in top-left corners so center sprites/tiles stay unobstructed
     cardinals = [
-        (0, -1, "U", (56, 189, 248, 235)),
-        (0, 1, "D", (56, 189, 248, 235)),
-        (-1, 0, "L", (56, 189, 248, 235)),
-        (1, 0, "R", (56, 189, 248, 235)),
+        (0, -1, "U", "UP"),
+        (0, 1, "D", "DOWN"),
+        (-1, 0, "L", "LEFT"),
+        (1, 0, "R", "RIGHT"),
     ]
-    for dx, dy, label, color in cardinals:
+    for dx, dy, label, dir_name in cardinals:
         tx = (PLAYER_TILE_COL + dx) * tile_px
         ty = (PLAYER_TILE_ROW + dy) * tile_px
+        is_solid = dir_name in blocked_dirs
+        is_temp = dir_name in temp_blocked_dirs
+        if is_solid:
+            outline_col = (248, 113, 113, 240)
+            fill_col = (239, 68, 68, 42)
+            tag_text = f"{label}x"
+            tag_fg = (254, 202, 202, 255)
+        elif is_temp:
+            outline_col = (251, 191, 36, 235)
+            fill_col = (245, 158, 11, 32)
+            tag_text = f"{label}~"
+            tag_fg = (254, 243, 199, 255)
+        else:
+            outline_col = (56, 189, 248, 225)
+            fill_col = (56, 189, 248, 14)
+            tag_text = label
+            tag_fg = (224, 242, 254, 250)
         draw.rectangle(
             [tx + 1, ty + 1, tx + tile_px - 2, ty + tile_px - 2],
-            fill=(56, 189, 248, 36),
-            outline=color,
+            fill=fill_col,
+            outline=outline_col,
             width=max(1, scale // 2 + 1),
         )
-        draw.text((tx + tile_px // 2 - 3, ty + tile_px // 2 - 5), label, fill=(255, 255, 255, 245), font=font)
+        tag_w = 17 if len(tag_text) > 1 else 11
+        draw.rectangle([tx + 2, ty + 2, tx + tag_w, ty + 12], fill=(8, 12, 20, 200))
+        draw.text((tx + 4, ty + 2), tag_text, fill=tag_fg, font=font)
 
     # Sparse relative coordinates on outer axes for long-horizon landmark estimation
     for col in range(0, GRID_COLS, 2):
@@ -102,10 +184,11 @@ def prepare_ai_frame(
     scale: int = 2,
     enable_grid_overlay: bool = True,
     scene_hint: str = "overworld",
+    affordances: dict[str, Any] | None = None,
 ) -> Image.Image:
     """Render the upscaled frame delivered to System 1 / System 2 Vision models."""
     if enable_grid_overlay and scene_hint == "overworld":
-        return draw_overworld_grid(native_frame, scale=scale)
+        return draw_overworld_grid(native_frame, scale=scale, affordances=affordances)
     return upscale_nearest(native_frame, scale=scale)
 
 

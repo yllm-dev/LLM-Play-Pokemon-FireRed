@@ -132,6 +132,7 @@ class GbaEmulator(ABC):
         self.saves_dir.mkdir(parents=True, exist_ok=True)
         self.total_frames: int = 0
         self.last_action: str = "WAIT"
+        self.last_action_saw_fade: bool = False
 
     @property
     @abstractmethod
@@ -185,10 +186,10 @@ class GbaEmulator(ABC):
         """
         act = action.upper().strip()
         self.last_action = act
+        self.last_action_saw_fade = False
         _ = speed_multiplier  # Emulated frame count remains exact; loop delay controls wall-clock speed.
 
         is_real_gba = self.backend_name != "mock"
-        pre_wram = self.read_wram_snapshot() if is_real_gba else None
 
         if act == "WAIT" or act not in ACTION_TO_BUTTON:
             self.step_frames(24)
@@ -209,8 +210,12 @@ class GbaEmulator(ABC):
                 # Allow Chinese/English text printer and battle prompts to finish rendering cleanly.
                 hold_frames = 3
                 settle_frames = 30
+            elif act == "SELECT":
+                # GBA naming keyboard page-flip (`UPPER -> lower -> digits`) animates ~30 frames
+                hold_frames = 3
+                settle_frames = 36
             else:
-                # START / SELECT / L / R menu toggle
+                # START / L / R menu toggle
                 hold_frames = 3
                 settle_frames = 18
 
@@ -218,25 +223,29 @@ class GbaEmulator(ABC):
             self.step_frames(settle_frames, held_buttons=None)
             total_stepped = hold_frames + settle_frames
 
-        # Automatic door/stairs/battle black-fade stabilization on real GBA hardware
+        # 100% Pure-Screen door/stairs/battle fade & iris-curtain stabilization (zero WRAM reads!)
         if is_real_gba:
+            saw_fade = False
             extra_frames = 0
-            for _ in range(8):
+            prev_mean = float(self.get_frame_rgb().mean())
+            for _ in range(12):
                 rgb = self.get_frame_rgb()
-                cur_wram = self.read_wram_snapshot()
-                map_changed = bool(
-                    pre_wram is not None
-                    and pre_wram.in_game
-                    and cur_wram.in_game
-                    and cur_wram.map_key != pre_wram.map_key
-                )
-                in_black_fade = float(rgb.mean()) < 12.0
-                if in_black_fade or (map_changed and extra_frames < 30):
-                    self.step_frames(10)
-                    extra_frames += 10
-                    total_stepped += 10
+                cur_mean = float(rgb.mean())
+                in_fade = cur_mean < 18.0 or cur_mean > 242.0
+                if in_fade:
+                    saw_fade = True
+                    self.step_frames(6)
+                    extra_frames += 6
+                    total_stepped += 6
+                    prev_mean = cur_mean
+                elif abs(cur_mean - prev_mean) > 1.2 or (saw_fade and extra_frames < 18):
+                    self.step_frames(6)
+                    extra_frames += 6
+                    total_stepped += 6
+                    prev_mean = cur_mean
                 else:
                     break
+            self.last_action_saw_fade = saw_fade
 
         return total_stepped
 
@@ -251,6 +260,7 @@ class GbaEmulator(ABC):
         slot: str,
         step: int = 0,
         ai_context: dict[str, Any] | None = None,
+        map_name: str = "",
     ) -> SaveSlotInfo:
         state_path, meta_path = self._slot_paths(slot)
         self.saves_dir.mkdir(parents=True, exist_ok=True)
@@ -272,11 +282,11 @@ class GbaEmulator(ABC):
         img.save(buf, format="PNG")
         thumb_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
-        snap = self.read_wram_snapshot()
+        resolved_map = map_name or "Screen-Only"
         info = SaveSlotInfo(
             slot=slot,
             updated_at=datetime.now(UTC).isoformat(),
-            map_name=snap.map_name,
+            map_name=resolved_map,
             step=step,
             backend=self.backend_name,
             thumbnail_b64=thumb_b64,
@@ -296,11 +306,10 @@ class GbaEmulator(ABC):
         self.load_state_bytes(state_path.read_bytes())
         if meta_path.is_file():
             return SaveSlotInfo.model_validate_json(meta_path.read_text(encoding="utf-8"))
-        snap = self.read_wram_snapshot()
         return SaveSlotInfo(
             slot=slot,
             updated_at=datetime.now(UTC).isoformat(),
-            map_name=snap.map_name,
+            map_name="Screen-Only",
             backend=self.backend_name,
         )
 

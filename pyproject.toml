@@ -35,8 +35,10 @@ firered-studio = "main:cli"
 only-include = [
     "main.py",
     "config.py",
+    "adapters",
     "ai",
     "emulator",
+    "harness",
     "studio",
     "walkthrough",
 ]

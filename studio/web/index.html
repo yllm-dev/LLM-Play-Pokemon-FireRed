@@ -18,6 +18,8 @@
             <span id="badge-backend" class="pill pill-cyan">EMU: --</span>
             <span id="badge-aimode" class="pill pill-purple">AI: --</span>
             <span id="badge-scene" class="pill pill-amber">SCENE: OVERWORLD</span>
+            <span id="badge-player" class="pill pill-emerald">ID: jasl</span>
+            <span id="badge-ironlaw" class="pill pill-cyan" title="铁律：AI与Harness仅输入240x160屏幕画面、仅输出手柄按键，零内存读取">👁 SCREEN-ONLY + PAD</span>
             <span id="badge-rec" class="pill pill-rec hidden">● REC 1080p60</span>
           </div>
         </div>
@@ -49,9 +51,14 @@
           <span>AI网格</span>
         </label>
 
-        <label class="toggle-chip">
+        <label class="toggle-chip" title="仅用于OBS直播观众记分牌显示队伍/徽章，绝不传入AI或Harness">
           <input id="toggle-wram" type="checkbox" checked />
-          <span>WRAM探针</span>
+          <span>📺 观众HUD</span>
+        </label>
+
+        <label class="toggle-chip" title="关闭后禁用本地攻略，仅凭视觉与拓扑记忆自主探索">
+          <input id="toggle-walkthrough" type="checkbox" checked />
+          <span>📚 知识库</span>
         </label>
 
         <button id="btn-savestate" class="btn">💾 存读档</button>
@@ -68,13 +75,18 @@
         <div class="panel viewport-panel">
           <div class="panel-head">
             <span class="panel-title">GAME VIEWPORT <small id="viewport-mode-tag">60FPS LIVE</small></span>
-            <div style="display:flex;align-items:center;gap:10px">
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="pill pill-emerald hidden" id="skill-pill">⚙ SKILL</span>
+              <button id="btn-viewport-pause" class="btn btn-xs console-only" title="暂停 / 继续 AI (Space)">⏸ 暂停</button>
               <span class="pill pill-cyan" id="fps-tag">-- FPS</span>
               <span class="location-tag" id="location-tag">Pallet Town (0, 0)</span>
             </div>
           </div>
           <div class="viewport-frame">
             <canvas id="gba-canvas" width="480" height="320" aria-label="Pokémon FireRed GBA Live Canvas"></canvas>
+            <div class="paused-banner hidden" id="paused-banner">
+              ⏸ AI 已暂停 · 按 Space 或点击继续（可直接按方向键/Z/X手动接管）
+            </div>
             <div class="planner-banner hidden" id="planner-banner">
               <span class="pulse"></span> SYSTEM 2 THINKING (ASYNC)
             </div>
@@ -155,6 +167,10 @@
 
           <div class="quest-box">
             <div class="quest-row">
+              <span class="q-label">CAMPAIGN</span>
+              <span class="q-text q-campaign" id="quest-campaign">--</span>
+            </div>
+            <div class="quest-row">
               <span class="q-label">OBJECTIVE</span>
               <span class="q-text" id="quest-main">--</span>
             </div>
@@ -175,11 +191,19 @@
             <div id="snippet-box" class="snippet-box hidden"></div>
           </div>
 
-          <div class="console-only diag-box">
-            <div class="thinking-head">
-              <span>LIVE DIAGNOSTICS (MOVED / WARPED / BLOCKED)</span>
+          <div class="console-only map-diag-split">
+            <div class="diag-box">
+              <div class="thinking-head">
+                <span>LIVE DIAGNOSTICS (MOVED / WARPED / SKILL)</span>
+              </div>
+              <pre id="diag-stream" class="diag-stream">等待步进诊断信息...</pre>
             </div>
-            <pre id="diag-stream" class="diag-stream">等待步进诊断信息...</pre>
+            <div class="diag-box ascii-map-box">
+              <div class="thinking-head">
+                <span>WORLD MEMORY TOPOLOGY</span>
+              </div>
+              <pre id="ascii-map-preview" class="ascii-map-stream">等待拓扑记忆...</pre>
+            </div>
           </div>
         </div>
       </section>

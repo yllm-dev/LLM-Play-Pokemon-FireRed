@@ -37,11 +37,21 @@ class RuntimeOptionsBody(BaseModel):
     speed_multiplier: float | None = None
     enable_grid_overlay: bool | None = None
     enable_wram_probe: bool | None = None
+    spectator_wram_hud: bool | None = None
+    enable_walkthrough: bool | None = None
+    harness_nav_mode: str | None = None
     planner_reasoning_effort: str | None = None
 
 
 class WalkthroughSaveBody(BaseModel):
     markdown: str
+
+
+class WalkthroughInjectBody(BaseModel):
+    doc_id: str = Field(..., description="Unique identifier for the injected reference document")
+    title: str = Field(default="", description="Human-readable title")
+    markdown: str = Field(..., description="Markdown contents to index into BM25 immediately")
+    persist: bool = Field(default=False, description="When true, also write to walkthrough guides directory")
 
 
 class RecordingStartBody(BaseModel):
@@ -75,11 +85,19 @@ def create_app(
 ) -> FastAPI:
     """Build the FastAPI Web Studio server with 60Hz live video WebSocket and async dual-brain loop."""
     cfg = settings or load_settings()
-    if force_mock and cfg.ai_mode == "auto":
-        cfg = cfg.model_copy(update={"ai_mode": "mock", "emulator_backend": "mock"})
+    if force_mock:
+        mock_updates: dict[str, Any] = {}
+        if cfg.ai_mode == "auto":
+            mock_updates["ai_mode"] = "mock"
+            mock_updates["emulator_backend"] = "mock"
+        if cfg.saves_dir == Path("./saves"):
+            mock_updates["saves_dir"] = Path("./saves/mock")
+        if mock_updates:
+            cfg = cfg.model_copy(update=mock_updates)
 
     emulator = create_emulator(cfg, force_mock=force_mock)
-    walkthrough = WalkthroughIndex(cfg.walkthrough_dir)
+    extra_dirs = [cfg.mechanics_dir] if cfg.mechanics_dir.is_dir() else None
+    walkthrough = WalkthroughIndex(cfg.walkthrough_dir, extra_dirs=extra_dirs)
     state_store = StudioStateStore()
     video_hub = VideoStreamHub()
     trajectory = TrajectoryLogger(cfg.recordings_dir)
@@ -138,7 +156,7 @@ def create_app(
                 logger.info(
                     "Auto-resumed `autosave_latest` at Step #%d (%s)",
                     loop.step_count,
-                    loop.last_wram.map_name,
+                    loop.odometry.pose.area_label,
                 )
             except Exception:
                 logger.warning("Could not auto-resume `autosave_latest`; starting fresh.", exc_info=True)
@@ -199,6 +217,9 @@ def create_app(
         return {
             "status": "ok",
             "backend": ctx.emulator.backend_name,
+            "adapter_name": ctx.loop.adapter.adapter_name,
+            "harness_nav_mode": ctx.loop.harness_nav_mode,
+            "enable_walkthrough": ctx.loop.enable_walkthrough,
             "ai_mode": ctx.loop.effective_ai_mode,
             "async_dual_brain": ctx.loop.async_planner,
             "ticker_running": ctx.ticker.is_running,
@@ -219,31 +240,31 @@ def create_app(
 
     @app.post("/api/control/toggle_pause")
     async def toggle_pause() -> dict[str, Any]:
-        ctx.loop.paused = not ctx.loop.paused
+        ctx.loop.set_paused(not ctx.loop.paused)
         snap = ctx.loop.build_studio_payload()
         snap["recording"] = ctx.recorder.status()
         await ctx.state_store.publish(snap)
-        return {"paused": ctx.loop.paused}
+        return {"paused": ctx.loop.paused, "state": snap}
 
     @app.post("/api/control/pause")
     async def pause() -> dict[str, Any]:
-        ctx.loop.paused = True
+        ctx.loop.set_paused(True)
         snap = ctx.loop.build_studio_payload()
         snap["recording"] = ctx.recorder.status()
         await ctx.state_store.publish(snap)
-        return {"paused": True}
+        return {"paused": True, "state": snap}
 
     @app.post("/api/control/resume")
     async def resume() -> dict[str, Any]:
-        ctx.loop.paused = False
+        ctx.loop.set_paused(False)
         snap = ctx.loop.build_studio_payload()
         snap["recording"] = ctx.recorder.status()
         await ctx.state_store.publish(snap)
-        return {"paused": False}
+        return {"paused": False, "state": snap}
 
     @app.post("/api/control/step")
     async def single_step() -> dict[str, Any]:
-        ctx.loop.paused = True
+        ctx.loop.set_paused(True)
         record = await ctx.loop.step_once()
         return {"step": record.step, "action": record.action, "scene": record.scene}
 
@@ -265,6 +286,9 @@ def create_app(
             speed_multiplier=body.speed_multiplier,
             enable_grid_overlay=body.enable_grid_overlay,
             enable_wram_probe=body.enable_wram_probe,
+            spectator_wram_hud=body.spectator_wram_hud,
+            enable_walkthrough=body.enable_walkthrough,
+            harness_nav_mode=body.harness_nav_mode,
             planner_reasoning_effort=body.planner_reasoning_effort,
         )
         snap = ctx.loop.build_studio_payload()
@@ -276,7 +300,10 @@ def create_app(
     async def reset_game() -> dict[str, Any]:
         ctx.ticker.abort_pending_actions()
         ctx.emulator.reset()
+        ctx.loop.odometry.reset()
         ctx.loop.stuck_detector.reset()
+        ctx.loop.skill_runner.clear("game_reset")
+        ctx.loop._reset_navigation_memory()
         ctx.loop.has_planned_once = False
         snap = ctx.loop.build_studio_payload()
         snap["recording"] = ctx.recorder.status()
@@ -312,6 +339,24 @@ def create_app(
     @app.get("/api/walkthrough")
     async def list_walkthrough() -> dict[str, Any]:
         return {"documents": ctx.walkthrough.list_documents()}
+
+    @app.post("/api/walkthrough/inject")
+    async def inject_walkthrough_doc(body: WalkthroughInjectBody) -> dict[str, Any]:
+        try:
+            doc = ctx.walkthrough.inject_document(
+                doc_id=body.doc_id,
+                title=body.title,
+                markdown=body.markdown,
+                persist=body.persist,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "doc_id": doc.doc_id,
+            "title": doc.title,
+            "sections": len(doc.sections),
+            "total_documents": len(ctx.walkthrough.documents),
+        }
 
     @app.get("/api/walkthrough/{doc_id}")
     async def get_walkthrough_doc(doc_id: str) -> dict[str, Any]:

@@ -66,12 +66,18 @@ class WalkthroughSearchHit:
 
 
 class WalkthroughIndex:
-    """In-memory BM25-style Markdown walkthrough library supporting search, section reads, and live editing."""
+    """In-memory BM25-style Markdown knowledge library supporting search, section reads, live editing, and runtime injection."""
 
-    def __init__(self, guides_dir: str | Path) -> None:
+    def __init__(
+        self,
+        guides_dir: str | Path,
+        extra_dirs: list[str | Path] | None = None,
+    ) -> None:
         self.guides_dir = Path(guides_dir)
+        self.extra_dirs: list[Path] = [Path(d) for d in (extra_dirs or [])]
         self.documents: dict[str, WalkthroughDocument] = {}
         self.sections: dict[str, WalkthroughSection] = {}
+        self._injected_docs: dict[str, tuple[str, str]] = {}
         self._doc_freq: dict[str, int] = {}
         self._avg_len: float = 1.0
         self.reload()
@@ -81,16 +87,31 @@ class WalkthroughIndex:
         self.sections.clear()
         self._doc_freq.clear()
 
-        if not self.guides_dir.exists():
-            self._avg_len = 1.0
-            return
+        dirs_to_scan: list[Path] = [self.guides_dir, *self.extra_dirs]
+        for scan_dir in dirs_to_scan:
+            if not scan_dir.exists():
+                continue
+            for md_path in sorted(scan_dir.glob("*.md")):
+                doc = self._parse_file(md_path)
+                self.documents[doc.doc_id] = doc
+                for sec in doc.sections:
+                    self.sections[sec.section_id] = sec
 
-        for md_path in sorted(self.guides_dir.glob("*.md")):
-            doc = self._parse_file(md_path)
+        for doc_id, (title, raw_markdown) in self._injected_docs.items():
+            doc = self._parse_markdown(
+                doc_id=doc_id,
+                raw=raw_markdown,
+                path=Path(f"<injected>/{doc_id}.md"),
+                fallback_title=title,
+            )
             self.documents[doc.doc_id] = doc
             for sec in doc.sections:
                 self.sections[sec.section_id] = sec
 
+        self._rebuild_bm25()
+
+    def _rebuild_bm25(self) -> None:
+        self._doc_freq.clear()
         total_len = 0
         for sec in self.sections.values():
             total_len += len(sec.tokens)
@@ -99,11 +120,19 @@ class WalkthroughIndex:
         self._avg_len = max(1.0, total_len / max(1, len(self.sections)))
 
     def _parse_file(self, md_path: Path) -> WalkthroughDocument:
-        doc_id = md_path.stem
         raw = md_path.read_text(encoding="utf-8")
+        return self._parse_markdown(doc_id=md_path.stem, raw=raw, path=md_path)
+
+    def _parse_markdown(
+        self,
+        doc_id: str,
+        raw: str,
+        path: Path,
+        fallback_title: str | None = None,
+    ) -> WalkthroughDocument:
         lines = raw.splitlines()
 
-        doc_title = doc_id
+        doc_title = fallback_title or doc_id
         for line in lines:
             if line.startswith("# "):
                 doc_title = line[2:].strip()
@@ -162,10 +191,38 @@ class WalkthroughIndex:
         return WalkthroughDocument(
             doc_id=doc_id,
             title=doc_title,
-            path=md_path,
+            path=path,
             raw_markdown=raw,
             sections=sections,
         )
+
+    def inject_document(
+        self,
+        doc_id: str,
+        title: str,
+        markdown: str,
+        persist: bool = False,
+    ) -> WalkthroughDocument:
+        """Dynamically inject a reference guide or user note into the BM25 index at runtime."""
+        safe_id = re.sub(r"[^a-zA-Z0-9_\-]", "_", doc_id.strip()).strip("_")
+        if not safe_id:
+            raise ValueError("Invalid doc_id")
+        clean_title = (title or safe_id).strip()
+        body = markdown.strip()
+        if not body.startswith("# "):
+            body = f"# {clean_title}\n\n{body}"
+
+        if persist:
+            self.guides_dir.mkdir(parents=True, exist_ok=True)
+            target = self.guides_dir / f"{safe_id}.md"
+            target.write_text(body + "\n", encoding="utf-8")
+            self._injected_docs.pop(safe_id, None)
+            self.reload()
+            return self.documents[safe_id]
+
+        self._injected_docs[safe_id] = (clean_title, body)
+        self.reload()
+        return self.documents[safe_id]
 
     def list_documents(self) -> list[dict[str, Any]]:
         return [

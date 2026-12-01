@@ -40,27 +40,48 @@ class TokenUsageMetrics(BaseModel):
         return max(0.0, min(1.0, self.cached_tokens / self.input_tokens))
 
 
+class CampaignPlan(BaseModel):
+    """Long-horizon macro strategy maintained by the Strategic Director (badges, team, grinding, items)."""
+
+    milestone_goal: str = "推进主线里程碑，稳步培养核心主力队伍并收集地区徽章"
+    lead_pokemon: str = ""
+    target_level: int = 0
+    catch_targets: list[str] = Field(default_factory=list)
+    resource_notes: str = "保持伤药、状态药与精灵球充足；队伍血量偏低或中毒时及时回复"
+    current_directive: str = "探索当前区域并建立初始地图记忆，推进眼前主线事件"
+    updated_at_step: int = 0
+
+    def to_compact_text(self) -> str:
+        catch_str = ", ".join(self.catch_targets) if self.catch_targets else "按队伍属性短板灵活捕捉"
+        lead_str = self.lead_pokemon or "当前属性占优主力"
+        lvl_str = f"Lv.{self.target_level}+" if self.target_level > 0 else "保持不低于对手"
+        return (
+            f"Milestone: {self.milestone_goal} | Directive: {self.current_directive} | "
+            f"Lead: {lead_str} ({lvl_str}) | Catch: {catch_str} | Resources: {self.resource_notes}"
+        )
+
+
 class QuestState(BaseModel):
     """Structured planning state maintained by System 2 and pinned in System 1's static prefix."""
 
-    chapter_id: str = "01_pallet_town_start"
-    main_objective: str = "从真新镇出发，拿到御三家并击败尼比道馆小刚赢得首枚灰色徽章 (Boulder Badge)"
-    sub_goal: str = "探索当前地图，按路线推进剧情与主线目标"
+    chapter_id: str = ""
+    main_objective: str = "探索当前区域并推进主线剧情与道馆进度"
+    sub_goal: str = "观察画面与地图记忆，推进当前主线目标或探索未知出口"
     done_when: str = "进入下一张地图、队伍宝可梦或关键道具发生变化、或当前子目标达成"
     route_hints: list[str] = Field(
         default_factory=lambda: [
-            "开局标题按 START/A 进入游戏；室内优先找到楼梯或门口向南走出",
-            "在真新镇向北触发大木博士并挑选妙蛙种子/杰尼龟",
-            "沿 1号道路 -> 常磐市 -> 2号道路 -> 常磐森林 -> 尼比市推进",
+            "开局标题按 START/A 进入游戏；室内优先观察楼梯或门垫走向出口",
+            "遇障碍主动绕行，避免对着墙体、树木或家具连续撞墙",
+            "推进剧情对话后回到大地图立刻向目标出口或关键 NPC 移动",
         ]
     )
     hazards: list[str] = Field(
         default_factory=lambda: [
-            "避免对着树墙或岩石连续撞墙；遇到障碍立刻绕行",
-            "HP 低于 35% 时及时使用伤药或回宝可梦中心恢复",
+            "避免对着墙体或树木连续撞墙；遇到障碍立刻绕行",
+            "HP 低于 35% 或中毒时及时使用伤药/解毒药或回中心恢复",
         ]
     )
-    battle_notes: str = "对战小刚岩石系优先使用草/水系招式（藤鞭/水枪）"
+    battle_notes: str = "利用 Gen 3 属性相克与物特分类，优先使用高命中克制/本系招式"
     updated_at_step: int = 0
 
     def to_stable_json(self) -> str:
@@ -92,7 +113,7 @@ class ToolCallTrace(BaseModel):
 
 
 class PlannerResult(BaseModel):
-    """Output of a System 2 slow-thinking wakeup turn."""
+    """Output of a System 2 tactical or strategic wakeup turn."""
 
     trigger_reason: str
     reasoning_content: str = ""
@@ -100,6 +121,10 @@ class PlannerResult(BaseModel):
     tool_calls: list[ToolCallTrace] = Field(default_factory=list)
     retrieved_snippets: list[str] = Field(default_factory=list)
     updated_quest: QuestState | None = None
+    updated_campaign: CampaignPlan | None = None
+    skills: list[dict[str, Any]] = Field(default_factory=list)
+    memory_notes: list[dict[str, str]] = Field(default_factory=list)
+    escalate_reason: str = ""
     suggested_immediate_action: str | None = None
     latency_ms: float = 0.0
     usage: TokenUsageMetrics = Field(default_factory=TokenUsageMetrics)
@@ -132,16 +157,29 @@ class StepRecord(BaseModel):
 
     def to_compact_line(self, include_wram: bool = True) -> str:
         outcome_tag = f" [{self.outcome}]" if self.outcome else ""
+        if (
+            include_wram
+            and self.outcome == "BLOCKED"
+            and self.wram is not None
+            and self.wram.in_game
+            and self.action in {"UP", "DOWN", "LEFT", "RIGHT"}
+        ):
+            dx, dy = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}[self.action]
+            bx, by = self.wram.x + dx, self.wram.y + dy
+            outcome_tag = (
+                f" [BLOCKED: tile ({bx},{by}) is solid obstacle; "
+                f"player still at ({self.wram.x},{self.wram.y})]"
+            )
         warn_tag = f" warn={','.join(self.diag_warnings)}" if self.diag_warnings else ""
         plan_tag = f" [PLAN:{self.planner_reason}]" if self.planner_triggered else ""
         if include_wram:
-            if self.pre_pos or self.post_pos:
+            if (self.pre_pos or self.post_pos) and (self.scene == "overworld" or self.pre_pos != self.post_pos):
                 return (
                     f"#{self.step}: scene={self.scene} | {self.pre_pos} --({self.action})--> "
                     f"{self.post_pos}{outcome_tag} conf={self.confidence:.2f} "
                     f"plan_p={self.needs_planner_prob:.2f}{warn_tag}{plan_tag}"
                 )
-            if self.wram and self.wram.in_game:
+            if self.scene == "overworld" and self.wram and self.wram.in_game:
                 return (
                     f"#{self.step}: scene={self.scene} action={self.action} "
                     f"@ {self.wram.map_name}({self.wram.x},{self.wram.y}){outcome_tag} "

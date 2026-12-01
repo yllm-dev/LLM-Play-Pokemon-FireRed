@@ -50,35 +50,56 @@ function drawOverworldGridOverlay() {
     ctx.stroke();
   }
 
-  // Player center cell (0, 0)
-  ctx.fillStyle = "rgba(255, 209, 102, 0.18)";
+  // Player center cell (0, 0) — crisp outline with dark-backed corner label so floor/furniture pixels stay clear
+  ctx.fillStyle = "rgba(255, 209, 102, 0.06)";
   ctx.strokeStyle = "rgba(255, 209, 102, 0.92)";
   ctx.lineWidth = 2;
   ctx.fillRect(pCol * tile + 1, pRow * tile + 1, tile - 2, tile - 2);
   ctx.strokeRect(pCol * tile + 1, pRow * tile + 1, tile - 2, tile - 2);
-  ctx.fillStyle = "rgba(255, 238, 150, 0.96)";
-  ctx.font = "bold 10px monospace";
-  ctx.fillText("0,0", pCol * tile + 5, pRow * tile + 13);
+  ctx.font = "bold 9px monospace";
+  ctx.fillStyle = "rgba(8, 12, 20, 0.78)";
+  ctx.fillRect(pCol * tile + 2, pRow * tile + 2, 20, 11);
+  ctx.fillStyle = "rgba(255, 238, 150, 0.98)";
+  ctx.fillText("0,0", pCol * tile + 4, pRow * tile + 10);
 
-  // Adjacent cardinal direction tags U / D / L / R
+  // Adjacent cardinal direction tags U / D / L / R placed in top-left corners (never covering center sprite/hat!)
   const dirs = [
     [0, -1, "U"],
     [0, 1, "D"],
     [-1, 0, "L"],
     [1, 0, "R"],
   ];
-  ctx.strokeStyle = "rgba(56, 189, 248, 0.85)";
-  ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.78)";
   ctx.lineWidth = 1.5;
   for (const [dx, dy, lbl] of dirs) {
     const x = (pCol + dx) * tile;
     const y = (pRow + dy) * tile;
+    ctx.fillStyle = "rgba(56, 189, 248, 0.05)";
     ctx.fillRect(x + 1, y + 1, tile - 2, tile - 2);
     ctx.strokeRect(x + 1, y + 1, tile - 2, tile - 2);
-    ctx.fillStyle = "#ffffff";
-    ctx.font = "bold 12px monospace";
-    ctx.fillText(lbl, x + tile / 2 - 4, y + tile / 2 + 4);
-    ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+    ctx.fillStyle = "rgba(8, 12, 20, 0.75)";
+    ctx.fillRect(x + 2, y + 2, 11, 11);
+    ctx.fillStyle = "#e0f2fe";
+    ctx.font = "bold 10px monospace";
+    ctx.fillText(lbl, x + 4, y + 11);
+  }
+  // Paint active A* planned path breadcrumbs onto live 60fps canvas using pure-screen VisualPose
+  const vpose = currentState?.visual_pose || {};
+  const planned = currentState?.active_skill?.planned_tiles || [];
+  if (vpose.in_overworld && planned.length > 0) {
+    ctx.fillStyle = "rgba(34, 211, 238, 0.72)";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+    ctx.lineWidth = 1;
+    for (const [tx, ty] of planned) {
+      const col = pCol + (Number(tx) - Number(vpose.x));
+      const row = pRow + (Number(ty) - Number(vpose.y));
+      if (col >= 0 && col < cols && row >= 0 && row < rows) {
+        ctx.beginPath();
+        ctx.arc(col * tile + tile / 2, row * tile + tile / 2, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
   }
   ctx.restore();
 }
@@ -136,8 +157,14 @@ function renderState(state) {
 
   // Header badges
   el("badge-backend").textContent = `EMU: ${(state.backend || "--").toUpperCase()}`;
-  el("badge-aimode").textContent = `AI: ${(state.ai_mode || "--").toUpperCase()}`;
+  const isPaused = Boolean(state.paused);
+  el("badge-aimode").textContent = isPaused
+    ? "AI: PAUSED"
+    : `AI: ${(state.ai_mode || "--").toUpperCase()}`;
   el("badge-scene").textContent = `SCENE: ${(state.scene || "overworld").toUpperCase()}`;
+  if (el("badge-player")) {
+    el("badge-player").textContent = `ID: ${state.player_name || "jasl"}`;
+  }
 
   const rec = state.recording || {};
   el("badge-rec").classList.toggle("hidden", !rec.recording);
@@ -147,22 +174,50 @@ function renderState(state) {
     recBtn.textContent = rec.recording ? `⏹ 停止录制 (${rec.duration_sec || 0}s)` : "⏺ 录制 MP4";
   }
 
-  // Pause button sync
+  // Pause button & viewport banner sync
   const pauseBtn = el("btn-pause");
   if (pauseBtn) {
-    pauseBtn.textContent = state.paused ? "▶ 继续" : "⏸ 暂停";
+    pauseBtn.textContent = isPaused ? "▶ 继续" : "⏸ 暂停";
+    pauseBtn.classList.toggle("btn-paused", isPaused);
+  }
+  const vpPauseBtn = el("btn-viewport-pause");
+  if (vpPauseBtn) {
+    vpPauseBtn.textContent = isPaused ? "▶ 继续" : "⏸ 暂停";
+    vpPauseBtn.classList.toggle("btn-paused", isPaused);
+  }
+  if (el("paused-banner")) {
+    el("paused-banner").classList.toggle("hidden", !isPaused);
   }
 
   // Options sync
   const opts = state.options || {};
   if (el("toggle-grid")) el("toggle-grid").checked = Boolean(opts.enable_grid_overlay);
-  if (el("toggle-wram")) el("toggle-wram").checked = Boolean(opts.enable_wram_probe);
+  if (el("toggle-wram")) {
+    el("toggle-wram").checked = Boolean(
+      typeof opts.spectator_wram_hud === "boolean" ? opts.spectator_wram_hud : opts.enable_wram_probe
+    );
+  }
+  if (el("toggle-walkthrough") && typeof opts.enable_walkthrough === "boolean") {
+    el("toggle-walkthrough").checked = Boolean(opts.enable_walkthrough);
+  }
   if (el("select-thinking") && opts.planner_reasoning_effort) {
     el("select-thinking").value = opts.planner_reasoning_effort;
   }
   if (el("speed-slider") && opts.speed_multiplier) {
     el("speed-slider").value = opts.speed_multiplier;
     el("speed-val").textContent = `${Number(opts.speed_multiplier).toFixed(1)}x`;
+  }
+
+  // Active mechanical Harness skill pill
+  const skillPill = el("skill-pill");
+  const skill = state.active_skill || {};
+  if (skillPill) {
+    if (skill.active && skill.label) {
+      skillPill.classList.remove("hidden");
+      skillPill.textContent = `⚙ ${skill.label} (${skill.steps_taken || 0}/${skill.max_steps || 0})`;
+    } else {
+      skillPill.classList.add("hidden");
+    }
   }
 
   // Game viewport fallback & instant client grid refresh
@@ -183,11 +238,16 @@ function renderState(state) {
     btn.classList.toggle("active", btn.dataset.action === lastAct);
   });
 
-  // WRAM Location, Party HP, Badges
+  // Location (Visual Odometry fallback when Spectator HUD is off) + Spectator Party/Badges
   const wram = state.wram || {};
-  el("location-tag").textContent = wram.in_game
-    ? `${wram.map_name} (${wram.x}, ${wram.y})`
-    : "Title / Pure-Vision";
+  const vpose = state.visual_pose || {};
+  if (wram.in_game) {
+    el("location-tag").textContent = `${wram.map_name} (${wram.x}, ${wram.y})`;
+  } else if (vpose.in_overworld) {
+    el("location-tag").textContent = `${vpose.area_label || vpose.area_id} (${vpose.x}, ${vpose.y})`;
+  } else {
+    el("location-tag").textContent = "Title / Screen-Only";
+  }
   el("money-tag").textContent = `₽ ${Number(wram.money || 0).toLocaleString()}`;
 
   const party = wram.party || [];
@@ -243,7 +303,15 @@ function renderState(state) {
     row.querySelector(".prob-pct").textContent = `${(p * 100).toFixed(1)}%`;
   });
 
-  // System 2 Quest & Thinking Stream
+  // System 2 Quest, Campaign Director & Thinking Stream
+  const campaign = state.campaign_plan || {};
+  if (el("quest-campaign")) {
+    const dirPrefix = state.director_active ? "[DIRECTOR THINKING] " : "";
+    el("quest-campaign").textContent =
+      `${dirPrefix}${campaign.milestone_goal || "--"}` +
+      (campaign.lead_pokemon ? ` · Lead: ${campaign.lead_pokemon}` : "") +
+      (campaign.target_level > 0 ? ` (Lv.${campaign.target_level}+)` : "");
+  }
   const quest = state.quest_state || {};
   el("quest-main").textContent = quest.main_objective || "--";
   el("quest-sub").textContent = quest.sub_goal || "--";
@@ -283,6 +351,14 @@ function renderState(state) {
     if (diagEl.textContent !== diagText) {
       diagEl.textContent = diagText;
       diagEl.scrollTop = diagEl.scrollHeight;
+    }
+  }
+
+  const asciiEl = el("ascii-map-preview");
+  if (asciiEl) {
+    const asciiText = state.ascii_map || "(暂无已探索地图拓扑)";
+    if (asciiEl.textContent !== asciiText) {
+      asciiEl.textContent = asciiText;
     }
   }
 
@@ -393,10 +469,45 @@ async function loadWalkthroughDoc(docId) {
   el("wt-status").textContent = "";
 }
 
+async function handleTogglePause() {
+  const res = await apiPost("/api/control/toggle_pause");
+  if (res && res.state) {
+    renderState(res.state);
+  }
+}
+
 function bindConsoleControls() {
+  // Always allow Spacebar pause/resume even in ?mode=broadcast
+  window.addEventListener("keydown", (ev) => {
+    if (["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement?.tagName)) return;
+    if (ev.code === "Space") {
+      ev.preventDefault();
+      handleTogglePause();
+      return;
+    }
+    if (isBroadcastMode) return;
+    const keyMap = {
+      ArrowUp: "UP",
+      ArrowDown: "DOWN",
+      ArrowLeft: "LEFT",
+      ArrowRight: "RIGHT",
+      KeyZ: "A",
+      KeyX: "B",
+      Enter: "START",
+      ShiftRight: "SELECT",
+    };
+    if (keyMap[ev.code]) {
+      ev.preventDefault();
+      apiPost("/api/control/manual_action", { action: keyMap[ev.code] });
+    }
+  });
+
   if (isBroadcastMode) return;
 
-  el("btn-pause").addEventListener("click", () => apiPost("/api/control/toggle_pause"));
+  el("btn-pause").addEventListener("click", handleTogglePause);
+  if (el("btn-viewport-pause")) {
+    el("btn-viewport-pause").addEventListener("click", handleTogglePause);
+  }
   el("btn-step").addEventListener("click", () => apiPost("/api/control/step"));
   el("btn-replan").addEventListener("click", () => apiPost("/api/control/force_planner", { reason: "manual_studio_trigger" }));
 
@@ -415,8 +526,14 @@ function bindConsoleControls() {
   });
 
   el("toggle-wram").addEventListener("change", (ev) => {
-    apiPost("/api/control/settings", { enable_wram_probe: ev.target.checked });
+    apiPost("/api/control/settings", { spectator_wram_hud: ev.target.checked });
   });
+
+  if (el("toggle-walkthrough")) {
+    el("toggle-walkthrough").addEventListener("change", (ev) => {
+      apiPost("/api/control/settings", { enable_walkthrough: ev.target.checked });
+    });
+  }
 
   el("btn-record").addEventListener("click", async () => {
     const isRec = Boolean(currentState?.recording?.recording);
@@ -475,28 +592,6 @@ function bindConsoleControls() {
   // Close modals
   document.querySelectorAll("[data-close-modal]").forEach((btn) => {
     btn.addEventListener("click", () => el(btn.dataset.closeModal).classList.add("hidden"));
-  });
-
-  // Keyboard shortcuts for manual takeover
-  window.addEventListener("keydown", (ev) => {
-    if (["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement?.tagName)) return;
-    const keyMap = {
-      ArrowUp: "UP",
-      ArrowDown: "DOWN",
-      ArrowLeft: "LEFT",
-      ArrowRight: "RIGHT",
-      KeyZ: "A",
-      KeyX: "B",
-      Enter: "START",
-      ShiftRight: "SELECT",
-    };
-    if (ev.code === "Space") {
-      ev.preventDefault();
-      apiPost("/api/control/toggle_pause");
-    } else if (keyMap[ev.code]) {
-      ev.preventDefault();
-      apiPost("/api/control/manual_action", { action: keyMap[ev.code] });
-    }
   });
 }
 

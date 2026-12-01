@@ -84,6 +84,7 @@ body.broadcast-mode .pad-btn {
   background: var(--panel-alt);
 }
 .pill-cyan { color: var(--cyan); border-color: rgba(34, 211, 238, 0.35); }
+.pill-emerald { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.55); background: rgba(16, 185, 129, 0.16); }
 .pill-purple { color: #d8b4fe; border-color: rgba(168, 85, 247, 0.45); }
 .pill-amber { color: #fcd34d; border-color: rgba(245, 158, 11, 0.4); }
 .pill-rec {
@@ -116,6 +117,8 @@ body.broadcast-mode .pad-btn {
 }
 .btn:hover { border-color: var(--cyan); color: #fff; }
 .btn-primary { background: rgba(34, 211, 238, 0.16); border-color: var(--cyan); color: #cffafe; }
+.btn-paused { background: rgba(245, 158, 11, 0.24) !important; border-color: var(--amber) !important; color: #fef3c7 !important; }
+.btn-xs { padding: 3px 8px; font-size: 11px; }
 .btn-purple { background: rgba(168, 85, 247, 0.18); border-color: var(--purple); color: #f3e8ff; }
 .btn-danger { background: rgba(239, 68, 68, 0.18); border-color: var(--red); color: #fee2e2; }
 .btn-danger.active { background: var(--red); color: #fff; }
@@ -215,6 +218,22 @@ body.broadcast-mode .pad-btn {
   object-fit: contain;
   image-rendering: pixelated;
   image-rendering: crisp-edges;
+}
+.paused-banner {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(120, 53, 15, 0.90);
+  border: 1px solid #fbbf24;
+  color: #fef3c7;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  pointer-events: none;
 }
 .planner-banner {
   position: absolute;
@@ -449,6 +468,7 @@ body.broadcast-mode .pad-btn {
   padding-top: 2px;
 }
 .q-text { color: var(--text); line-height: 1.35; }
+.q-campaign { color: #6ee7b7; font-size: 11.5px; }
 .q-highlight { color: #fde68a; font-weight: 600; }
 .quest-hints {
   margin-top: 4px;
@@ -513,15 +533,21 @@ body.broadcast-mode .pad-btn {
   overflow-y: auto;
 }
 
-.diag-box {
+.map-diag-split {
+  display: grid;
+  grid-template-columns: 1.15fr 0.85fr;
+  gap: 8px;
   margin-top: 8px;
+}
+.diag-box {
   background: #070b14;
   border: 1px solid #1e2d48;
   border-radius: 8px;
   padding: 6px 9px;
-  height: 92px;
+  height: 102px;
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 .diag-stream {
   flex: 1;
@@ -532,6 +558,15 @@ body.broadcast-mode .pad-btn {
   white-space: pre-wrap;
   word-break: break-all;
   color: #93c5fd;
+}
+.ascii-map-stream {
+  flex: 1;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  line-height: 1.15;
+  white-space: pre;
+  color: #a7f3d0;
 }
 
 /* Telemetry Footer */

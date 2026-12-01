@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import time
 from typing import Any, Protocol
 
 import httpx
+import numpy as np
+from PIL import Image
 
+from adapters.base import PureVisionAdapter
 from ai.http_client import ManagedOpenAIClient, create_openai_client
 from ai.models import ALL_SCENES, DecisionResult, QuestState, SceneType, StepRecord, TokenUsageMetrics
 from ai.prompts import ACTION_CHOICES, SCENE_CHOICES, build_decisions_payload
@@ -103,6 +108,7 @@ class BaseDecisionsClient(Protocol):
         image_b64: str,
         legal_actions: list[str] | None = None,
         extra_context: str = "",
+        enable_walkthrough: bool = True,
     ) -> DecisionResult: ...
 
     async def aclose(self) -> None: ...
@@ -136,10 +142,11 @@ class DecisionsClient:
         image_b64: str,
         legal_actions: list[str] | None = None,
         extra_context: str = "",
+        enable_walkthrough: bool = True,
     ) -> DecisionResult:
         payload = build_decisions_payload(
             model=self.settings.decisions_model,
-            walkthrough_chapter_md=walkthrough_chapter_md,
+            walkthrough_chapter_md=walkthrough_chapter_md if enable_walkthrough else "",
             quest_state=quest_state,
             recent_steps=recent_steps,
             wram=wram,
@@ -150,6 +157,8 @@ class DecisionsClient:
             prompt_cache_key=self.settings.decisions_prompt_cache_key,
             legal_actions=legal_actions,
             extra_context=extra_context,
+            enable_walkthrough=enable_walkthrough,
+            player_name=self.settings.player_name,
         )
         self.last_payload = payload
 
@@ -261,10 +270,11 @@ class MockDecisionsClient:
         image_b64: str,
         legal_actions: list[str] | None = None,
         extra_context: str = "",
+        enable_walkthrough: bool = True,
     ) -> DecisionResult:
         payload = build_decisions_payload(
             model="mock-gpt-6-luna",
-            walkthrough_chapter_md=walkthrough_chapter_md,
+            walkthrough_chapter_md=walkthrough_chapter_md if enable_walkthrough else "",
             quest_state=quest_state,
             recent_steps=recent_steps,
             wram=wram,
@@ -272,6 +282,8 @@ class MockDecisionsClient:
             image_b64=image_b64,
             legal_actions=legal_actions,
             extra_context=extra_context,
+            enable_walkthrough=enable_walkthrough,
+            player_name=self.settings.player_name,
         )
         self.last_payload = payload
 
@@ -338,10 +350,46 @@ class MockDecisionsClient:
                         confidence = 0.31
                         needs_planner = 0.66
         else:
-            # Pure-vision / Title fallback: alternate A / UP gently
-            best_action = "START" if self._call_count <= 2 else ("A" if self._call_count % 3 == 0 else "UP")
-            scene = "cutscene_or_title" if self._call_count <= 2 else "overworld"
-            confidence = 0.72
+            # 100% Pure-Screen simulator heuristics (classify attached PNG frame directly without WRAM!)
+            vis_scene = "overworld"
+            try:
+                raw_png = base64.b64decode(image_b64)
+                pil = Image.open(io.BytesIO(raw_png)).convert("RGB")
+                if pil.size != (240, 160):
+                    pil = pil.resize((240, 160), Image.Resampling.NEAREST)
+                vis_scene = PureVisionAdapter().classify_scene(np.asarray(pil, dtype=np.uint8), None)
+            except Exception:
+                vis_scene = "overworld"
+
+            if vis_scene == "battle":
+                scene = "trainer_battle"
+                best_action = "A"
+                confidence = 0.86
+                needs_planner = 0.14
+            elif vis_scene == "dialog":
+                scene = "dialog"
+                best_action = "A"
+                confidence = 0.88
+                needs_planner = 0.10
+            elif vis_scene == "menu":
+                scene = "menu"
+                best_action = "B"
+                confidence = 0.80
+                needs_planner = 0.15
+            elif vis_scene == "title":
+                scene = "cutscene_or_title"
+                best_action = "START"
+                confidence = 0.82
+                needs_planner = 0.12
+            else:
+                scene = "overworld"
+                best_action = "UP"
+                confidence = 0.89
+                needs_planner = 0.12
+                if recent_steps and recent_steps[-1].outcome == "BLOCKED":
+                    best_action = "RIGHT"
+                    confidence = 0.31
+                    needs_planner = 0.66
 
         # Construct realistic softmax-like probability distribution across actions
         weights: dict[str, float] = {a: 0.015 for a in action_legal}

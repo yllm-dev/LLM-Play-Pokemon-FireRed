@@ -13,7 +13,7 @@ import numpy as np
 from fastapi import WebSocket
 from PIL import Image
 
-from emulator.base import ACTION_TO_BUTTON, GbaButton, GbaEmulator, WramSnapshot
+from emulator.base import ACTION_TO_BUTTON, GbaButton, GbaEmulator
 
 logger = logging.getLogger(__name__)
 
@@ -80,10 +80,11 @@ class _QueuedAction:
     button: GbaButton | None
     hold_remaining: int
     settle_remaining: int
-    pre_wram: WramSnapshot | None
     future: asyncio.Future[int]
     frames_executed: int = 0
     fade_frames_done: int = 0
+    saw_fade: bool = False
+    last_mean: float = -1.0
     is_mock_fired: bool = False
 
 
@@ -166,6 +167,8 @@ class RealtimeEmulatorTicker:
             return btn, 3, 16
         if act in {"A", "B"}:
             return btn, 3, 30
+        if act == "SELECT":
+            return btn, 3, 36
         return btn, 3, 18
 
     async def execute_action_realtime(self, action: str, scene_hint: str = "overworld") -> int:
@@ -177,7 +180,6 @@ class RealtimeEmulatorTicker:
         fut: asyncio.Future[int] = loop.create_future()
         btn, hold_f, settle_f = self._compute_timing(action, scene_hint)
         is_real_gba = self.emulator.backend_name != "mock"
-        pre_wram = self.emulator.read_wram_snapshot() if is_real_gba else None
 
         # On MockGbaEmulator (discrete step simulator), keep total ticks short so tests & mock demo stay snappy
         if not is_real_gba:
@@ -189,7 +191,6 @@ class RealtimeEmulatorTicker:
             button=btn,
             hold_remaining=hold_f,
             settle_remaining=settle_f,
-            pre_wram=pre_wram,
             future=fut,
         )
         self._queue.append(item)
@@ -202,8 +203,7 @@ class RealtimeEmulatorTicker:
         if self._active is None and self._queue:
             self._active = self._queue.popleft()
             self.emulator.last_action = self._active.action
-            if is_real_gba and self._active.pre_wram is None:
-                self._active.pre_wram = self.emulator.read_wram_snapshot()
+            self.emulator.last_action_saw_fade = False
 
         active = self._active
         if active is not None:
@@ -232,23 +232,22 @@ class RealtimeEmulatorTicker:
                     active.settle_remaining -= 1
                     active.frames_executed += 1
                 else:
-                    # Automatic door/stairs/battle black-fade settle ticks
+                    # 100% Pure-Screen door/stairs/battle fade & curtain settle ticks (zero WRAM reads!)
                     rgb = self.emulator.get_frame_rgb()
-                    cur_wram = self.emulator.read_wram_snapshot()
-                    map_changed = bool(
-                        active.pre_wram is not None
-                        and active.pre_wram.in_game
-                        and cur_wram.in_game
-                        and cur_wram.map_key != active.pre_wram.map_key
-                    )
-                    in_black_fade = float(rgb.mean()) < 12.0
-                    if active.fade_frames_done < 80 and (
-                        in_black_fade or (map_changed and active.fade_frames_done < 30)
+                    cur_mean = float(rgb.mean())
+                    in_fade = cur_mean < 18.0 or cur_mean > 242.0
+                    if in_fade:
+                        active.saw_fade = True
+                    changing_brightness = active.last_mean >= 0.0 and abs(cur_mean - active.last_mean) > 0.8
+                    active.last_mean = cur_mean
+                    if active.fade_frames_done < 84 and (
+                        in_fade or changing_brightness or (active.saw_fade and active.fade_frames_done < 20)
                     ):
                         self.emulator.step_frames(1, held_buttons=None)
                         active.fade_frames_done += 1
                         active.frames_executed += 1
                     else:
+                        self.emulator.last_action_saw_fade = active.saw_fade
                         if not active.future.done():
                             active.future.set_result(active.frames_executed)
                         self._active = None

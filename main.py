@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+from pathlib import Path
 
 import uvicorn
 
@@ -50,6 +51,28 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Disable WRAM probe to benchmark pure-vision control",
     )
     parser.add_argument(
+        "--no-walkthrough",
+        action="store_true",
+        help="Disable walkthrough guides so the agent plays purely from vision, mechanics intuition & WorldMemory",
+    )
+    parser.add_argument(
+        "--adapter",
+        choices=["auto", "firered", "hoenn", "pure_vision"],
+        default="",
+        help="Override game memory/telemetry adapter (auto detects from GBA ROM code)",
+    )
+    parser.add_argument(
+        "--nav-mode",
+        choices=["mechanical", "supervised"],
+        default="",
+        help="Harness navigation execution mode (`mechanical` default smooth A*, `supervised` per-tile Decisions)",
+    )
+    parser.add_argument(
+        "--player-name",
+        default="",
+        help="Override player name entered at game start (1-7 chars; default from .env: jasl)",
+    )
+    parser.add_argument(
         "--quiet",
         action="store_true",
         help="Suppress per-step diagnostic log lines in terminal output",
@@ -74,20 +97,32 @@ async def _run_headless(args: argparse.Namespace) -> None:
         updates["ai_mode"] = args.ai_mode
     elif args.mock:
         updates["ai_mode"] = "mock"
+    if args.mock and settings.saves_dir == Path("./saves"):
+        updates["saves_dir"] = Path("./saves/mock")
     if args.pure_vision:
         updates["enable_wram_probe"] = False
+        updates["spectator_wram_hud"] = False
+    if args.no_walkthrough:
+        updates["enable_walkthrough"] = False
+    if args.adapter:
+        updates["game_adapter"] = args.adapter
+    if args.nav_mode:
+        updates["harness_nav_mode"] = args.nav_mode
+    if args.player_name.strip():
+        updates["player_name"] = args.player_name.strip()[:7]
     if updates:
         settings = settings.model_copy(update=updates)
 
     emu = create_emulator(settings, force_mock=args.mock)
-    kb = WalkthroughIndex(settings.walkthrough_dir)
+    extra_dirs = [settings.mechanics_dir] if settings.mechanics_dir.is_dir() else None
+    kb = WalkthroughIndex(settings.walkthrough_dir, extra_dirs=extra_dirs)
     loop = DualBrainLoop(settings=settings, emulator=emu, walkthrough=kb)
     loop.verbose_diagnostics = not args.quiet
     if not args.fresh and not args.mock and settings.auto_resume_on_start:
         meta = emu.read_slot_meta("autosave_latest")
         if meta is not None and (not meta.backend or meta.backend == emu.backend_name):
             loop.load_checkpoint("autosave_latest")
-            print(f"Resumed `autosave_latest` at Step #{loop.step_count} ({loop.last_wram.map_name})")
+            print(f"Resumed `autosave_latest` at Step #{loop.step_count} ({loop.odometry.pose.area_label})")
     try:
         for _ in range(args.headless_steps):
             rec = await loop.step_once()
@@ -122,8 +157,19 @@ def cli() -> None:
         updates["emulator_backend"] = args.backend
     if args.ai_mode:
         updates["ai_mode"] = args.ai_mode
+    if args.mock and settings.saves_dir == Path("./saves"):
+        updates["saves_dir"] = Path("./saves/mock")
     if args.pure_vision:
         updates["enable_wram_probe"] = False
+        updates["spectator_wram_hud"] = False
+    if args.no_walkthrough:
+        updates["enable_walkthrough"] = False
+    if args.adapter:
+        updates["game_adapter"] = args.adapter
+    if args.nav_mode:
+        updates["harness_nav_mode"] = args.nav_mode
+    if args.player_name.strip():
+        updates["player_name"] = args.player_name.strip()[:7]
     if args.host:
         updates["studio_host"] = args.host
     if args.port:
